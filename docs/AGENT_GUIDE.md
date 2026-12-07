@@ -80,6 +80,7 @@ parameter(:Hz, 0.2)                      # 固定参数：lower == upper
 
 parameter(:D, 32, 128)                    # 见下：整型
 integer_parameter(:D, 32, 128)            # 整型参数（from_unit 四舍五入）
+derived_parameter(:Jzz, θ -> θ[1] * θ[2]) # 绑定/派生：不搜索，由其它参数算出来
 categorical_parameter(:mode, ["ED","XTRG"])  # 类别参数（θ 里存 1-based 索引）
 
 space = ParameterSpace(parameter(:J, 0.6, 1.4), parameter(:Δ, 0.4, 1.2), parameter(:Hz, 0.2))
@@ -90,6 +91,11 @@ to_unit(space, θ) / from_unit(space, u)   # 物理 ↔ 单位立方（固定量
 ```
 
 **要点**：传给目标和正演的 `θ` 是**完整向量（含固定参数）**，顺序 = 声明顺序。
+
+**派生参数（ties）**不占搜索坐标：`from_unit` 先填自由/固定坐标，再按声明顺序算
+`θ[i] = f(θ)`，所以可以写 `Jzz = J1·δ`、`Γ = K·tanh(t)` 这类关系，而不用在 `forward` 里
+手工推导。后声明的派生参数可以引用先声明的；产出非有限值会立刻报错（通常是声明顺序错了）。
+`parameter_names`/checkpoint 里包含派生列，`to_unit` 会忽略它们。
 
 整型/类别参数各占 **1 个坐标**：`from_unit` 对整型四舍五入、对类别取最近索引（1-based），
 所以 `forward` 里要自己查表：`mode = levels[round(Int, θ[3])]`。类别被当成等距有序轴，这是

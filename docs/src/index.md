@@ -25,9 +25,11 @@ FixedParameter
 FreeParameter
 IntegerParameter
 CategoricalParameter
+DerivedParameter
 parameter
 integer_parameter
 categorical_parameter
+derived_parameter
 ParameterSpace
 to_unit
 from_unit

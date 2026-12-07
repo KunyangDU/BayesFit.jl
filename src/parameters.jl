@@ -84,6 +84,22 @@ struct CategoricalParameter <: AbstractParameter
 end
 
 """
+    DerivedParameter(name, f)
+
+A parameter that is **not searched**: after the free and fixed coordinates are known,
+`θ[i] = f(θ)` is computed and stored in the parameter vector. Use it for relations that
+the physics fixes, such as `Jzz = J1 * δz` or `Γ = K * tanh(t)`.
+
+Derived parameters are evaluated in declaration order, so a derived parameter may depend on
+an earlier derived one. They appear in `θ`, in `parameter_names` and in the checkpoint, but
+they do not take a coordinate in the unit cube.
+"""
+struct DerivedParameter <: AbstractParameter
+    name::Symbol
+    f::Function
+end
+
+"""
     parameter(name, value) -> FixedParameter
     parameter(name, lower, upper; scale = :linear) -> FreeParameter
     integer_parameter(name, lower, upper) -> IntegerParameter
@@ -96,6 +112,7 @@ parameter(name::Symbol, lower::Real, upper::Real; scale::Symbol=:linear) =
     FreeParameter(Symbol(name), lower, upper; scale=scale)
 integer_parameter(name::Symbol, lower::Integer, upper::Integer) =
     IntegerParameter(Symbol(name), lower, upper)
+derived_parameter(name::Symbol, f::Function) = DerivedParameter(Symbol(name), f)
 categorical_parameter(name::Symbol, levels::AbstractVector) =
     CategoricalParameter(Symbol(name), levels)
 
@@ -103,6 +120,10 @@ is_free(::FixedParameter) = false
 is_free(::FreeParameter) = true
 is_free(::IntegerParameter) = true
 is_free(::CategoricalParameter) = true
+is_free(::DerivedParameter) = false
+
+is_derived(p::AbstractParameter) = p isa DerivedParameter
+is_derived(::DerivedParameter) = true
 
 """
     ParameterSpace(ps::AbstractParameter...)
@@ -112,10 +133,13 @@ The set of parameters to optimize. At least one parameter must be free.
 struct ParameterSpace
     parameters::Vector{AbstractParameter}
     free_indices::Vector{Int}
+    derived_indices::Vector{Int}
     function ParameterSpace(ps::AbstractVector{<:AbstractParameter})
         idx = findall(is_free, ps)
         isempty(idx) && throw(ArgumentError("ParameterSpace needs at least one free parameter"))
-        new(collect(AbstractParameter, ps), idx)
+        names = [p.name for p in ps]
+        allunique(names) || throw(ArgumentError("ParameterSpace: parameter names must be unique"))
+        new(collect(AbstractParameter, ps), idx, findall(is_derived, ps))
     end
 end
 ParameterSpace(ps::AbstractParameter...) = ParameterSpace(collect(AbstractParameter, ps))
@@ -135,6 +159,8 @@ function Base.show(io::IO, space::ParameterSpace)
             push!(parts, string(p.name, " ∈ ", p.lower, ":", p.upper, " (int)"))
         elseif p isa CategoricalParameter
             push!(parts, string(p.name, " ∈ {", join(p.levels, ", "), "}"))
+        elseif p isa DerivedParameter
+            push!(parts, string(p.name, " = f(θ) (derived)"))
         else
             push!(parts, string(p.name, " = ", p.value))
         end
@@ -208,6 +234,15 @@ function from_unit(space::ParameterSpace, u::AbstractVector{<:Real})
     θ = [isfree_fixed_value(p) for p in space.parameters]
     for (k, i) in enumerate(space.free_indices)
         θ[i] = from_unit(space.parameters[i], u[k])
+    end
+    # derived coordinates: evaluated in declaration order, may use earlier derived values
+    for i in space.derived_indices
+        p = space.parameters[i]
+        value = p.f(θ)
+        isfinite(value) || throw(ArgumentError(
+            "DerivedParameter($(p.name)) produced a non-finite value; " *
+            "check the declaration order of derived parameters"))
+        θ[i] = float(value)
     end
     return θ
 end

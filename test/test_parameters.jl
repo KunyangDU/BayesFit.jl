@@ -47,6 +47,28 @@
         @test from_unit(space, [-1.0, 2.0])[1] == 0.0
     end
 
+    @testset "derived parameters" begin
+        space = ParameterSpace(parameter(:J1, 0.6, 1.4), parameter(:δ, 0.5, 1.2),
+            derived_parameter(:Jzz, θ -> θ[1] * θ[2]),
+            derived_parameter(:Δ, θ -> θ[3] / θ[1]),      # depends on an earlier derived
+            parameter(:Hz, 0.2))
+        @test dimension(space) == 2                     # derived do not count
+        @test parameter_names(space) == [:J1, :δ, :Jzz, :Δ, :Hz]
+        @test bounds(space) == ([0.6, 0.5], [1.4, 1.2])
+        @test length(free_parameters(space)) == 2
+
+        θ = from_unit(space, [0.5, 0.5])
+        @test θ[3] ≈ θ[1] * θ[2]
+        @test θ[4] ≈ θ[3] / θ[1]
+        @test to_unit(space, θ) ≈ [0.5, 0.5]
+        @test θ[5] == 0.2
+
+        @test_throws ArgumentError from_unit(ParameterSpace(parameter(:a, 0.0, 1.0),
+            derived_parameter(:bad, θ -> NaN)), [0.5])
+        @test_throws ArgumentError ParameterSpace(parameter(:a, 0.0, 1.0),
+            derived_parameter(:a, θ -> 1.0))
+    end
+
     @testset "iteration protocol" begin
         space = ParameterSpace(parameter(:a, 0.0, 1.0))
         @test collect(space) == [space[1]]

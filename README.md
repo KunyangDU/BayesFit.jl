@@ -167,6 +167,7 @@ back to random search.
 | --- | --- |
 | `parameter`, `ParameterSpace` | search space; `FreeParameter` / `FixedParameter` |
 | `integer_parameter`, `categorical_parameter` | integer and categorical coordinates |
+| `derived_parameter` | parameters fixed by a relation, e.g. `Jzz = J1 * δ` (not searched) |
 | `to_unit`, `from_unit` | physical ↔ unit-cube coordinates |
 | `AbstractSurrogateModel`, `KrigingModel`, `GaussianProcessModel`, `fit_surrogate`, `predict` | surrogate models |
 | `AbstractAcquisition`, `ExpectedImprovement`, `ExpectedImprovementPlus`, `UpperConfidenceBound`, `ProbabilityOfImprovement`, `score` | acquisition functions |

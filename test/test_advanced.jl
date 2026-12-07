@@ -27,6 +27,29 @@
         @test isinteger(best_parameters(res)[3])
     end
 
+    # ── P1-2 derived (tied) parameters ────────────────────────────────────
+    @testset "derived parameters in a fit" begin
+        # Jzz = J1 * δ is not searched; the optimum is J1 = 1.0, δ = 0.9
+        space = ParameterSpace(parameter(:J1, 0.6, 1.4), parameter(:δ, 0.5, 1.2),
+            derived_parameter(:Jzz, θ -> θ[1] * θ[2]))
+        objective = FunctionObjective(θ -> (θ[3] - 0.9)^2 + (θ[1] - 1.0)^2)
+        strategy = OptimizationStrategy(GaussianProcessModel,
+            [Phase(ExpectedImprovementPlus(0.4), 6), Phase(ExpectedImprovement(0.0), 6)];
+            initial_design=8, seed=11, verbose=false, checkpoint=joinpath(mktempdir(), "d.csv"))
+        res = optimize(space, objective, strategy)
+        @test length(best_parameters(res)) == 3
+        @test best_parameters(res)[1] ≈ 1.0 atol = 0.05
+        @test best_parameters(res)[2] ≈ 0.9 atol = 0.08
+        @test best_parameters(res)[3] ≈ best_parameters(res)[1] * best_parameters(res)[2]
+        @test best_value(res) < 1.0e-2
+
+        # checkpoint column names include the derived parameter, and resume round-trips
+        path = strategy.checkpoint
+        @test checkpoint_names(path) == ["J1", "δ", "Jzz"]
+        rows = resume(path; names=parameter_names(space))
+        @test length(rows) == length(observations(res))
+    end
+
     # ── P1-5 repeated evaluations ─────────────────────────────────────────
     @testset "repeated evaluations" begin
         calls = Ref(0)
