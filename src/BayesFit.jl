@@ -88,7 +88,7 @@ export
     OptimizationResult, best_parameters, best_value, history_table, write_history,
     write_residuals,
     # checkpoints
-    Checkpoint, checkpoint_names, read_checkpoint, resume,
+    Checkpoint, checkpoint_names, read_checkpoint, resume, repair_checkpoint!,
     # persistence and diagnostics
     save_result, load_result, posterior_grid, posterior_to_matrix,
     # convenience

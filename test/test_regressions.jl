@@ -109,6 +109,63 @@
         @test resume(old; with_constraints=true)[1][3] == Float64[]
     end
 
+    # ── ninth review: same-path resume, conflicting ids, truncated rows ──
+    @testset "same-path resume keeps the record identity" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.csv")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        mkpath_strategy(ws) = OptimizationStrategy(KrigingModel,
+            [Phase(ExpectedImprovement(0.0), 1)]; initial_design=1, seed=1,
+            verbose=false, checkpoint=path, warm_start=ws)
+
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), mkpath_strategy(Tuple[]))
+        tell!(opt, [0.2], 0.01)
+        rows = resume(path; names=parameter_names(space1))
+        @test length(rows) == 1
+
+        # resume into the *same* file, then invalidate the point
+        opt2 = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), mkpath_strategy(rows))
+        tell!(opt2, [0.2], EvaluationResult(0.01, :invalid, nothing))
+        @test isempty(resume(path; names=parameter_names(space1)))
+        @test best(opt2) === nothing
+        cp = read_checkpoint(path)
+        @test allunique(cp.obs_id) || length(unique(cp.obs_id)) == 1
+    end
+
+    @testset "conflicting ids are reported and repairable" begin
+        dir = mktempdir()
+        path = joinpath(dir, "bad.csv")
+        open(path, "w") do io
+            println(io, "iteration,phase,x,value,status,elapsed,constraints,obs_id")
+            println(io, "1,0,0.2,0.1,ok,1.0,,1")
+            println(io, "1,0,0.8,0.2,ok,2.0,,1")     # same id, different point
+        end
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        @test_throws ArgumentError read_checkpoint(path)
+        @test_throws ArgumentError resume(path; names=parameter_names(space1))
+        repair_checkpoint!(path)
+        rows = resume(path; names=parameter_names(space1))
+        @test sort([r[1][1] for r in rows]) == [0.2, 0.8]
+        @test length(read_checkpoint(path)) == 2
+    end
+
+    @testset "a truncated old row aborts before migration" begin
+        dir = mktempdir()
+        path = joinpath(dir, "old.csv")
+        open(path, "w") do io
+            println(io, "iteration,phase,x,value,status,elapsed")
+            println(io, "1,0,0.5,0.2,ok,1.0")
+            println(io, "2,0,0.6")                    # truncated
+        end
+        before = read(path, String)
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
+            initial_design=1, seed=1, verbose=false, checkpoint=path)
+        @test_throws ArgumentError BayesOptimizer(space1,
+            FunctionObjective(θ -> θ[1]^2), strategy)
+        @test read(path, String) == before            # untouched
+    end
+
     # ── eighth review: migration ids, wave numbering, correction phase ───
     @testset "migration keeps distinct old points" begin
         for with_constraints in (false, true)

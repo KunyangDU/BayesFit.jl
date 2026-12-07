@@ -101,6 +101,24 @@ function read_checkpoint(path::AbstractString)
         push!(ids, has_ids ? something(tryparse(Int, strip(parts[n])), iteration[end]) :
                             iteration[end])
     end
+    if has_ids
+        # a file migrated by an older version can carry one id for several different
+        # points; merging them on resume would silently drop observations
+        seen = Dict{Int,Tuple}()
+        first_row = Dict{Int,Int}()
+        for i in eachindex(ids)
+            key = Tuple(theta[i])
+            id = ids[i]
+            if haskey(seen, id) && seen[id] != key
+                throw(ArgumentError(
+                    "BayesFit: checkpoint $path uses obs_id $id for two different points " *
+                    "(rows $(first_row[id]) and $(i + 1)); run repair_checkpoint!(path) " *
+                    "to reassign the ids"))
+            end
+            seen[id] = key
+            get!(first_row, id, i + 1)
+        end
+    end
     return Checkpoint(names, iteration, phase, theta, value, status, constraints, ids, has_ids)
 end
 
@@ -150,6 +168,54 @@ function resume(path::AbstractString; names::Union{Nothing,Vector{Symbol}}=nothi
               (checkpoint.theta[i], checkpoint.value[i]))
     end
     return rows
+end
+
+"""
+    repair_checkpoint!(path) -> path
+
+Reassign the stable record ids of a checkpoint whose `obs_id` column maps one id to
+several different physical points (files written by v0.10.x). Rows that describe the same
+point share an id, so a later correction still wins on resume; the parameters, values and
+statuses are left untouched. The file is replaced atomically.
+"""
+function repair_checkpoint!(path::AbstractString)
+    isfile(path) || throw(ArgumentError("BayesFit: checkpoint $path does not exist"))
+    lines = readlines(path)
+    isempty(lines) && throw(ArgumentError("BayesFit: checkpoint $path is empty"))
+    header = split(lines[1], ',')
+    has_constraints, has_ids, last_param = _layout(header)
+    has_ids || return path                      # nothing to repair
+
+    ids = Dict{Tuple,Int}()
+    next_id = 1
+    body = String[]
+    for line in lines[2:end]
+        isempty(strip(line)) && continue
+        parts = split(line, ',')
+        θ = tryparse.(Float64, strip.(parts[3:last_param]))
+        key = any(isnothing, θ) ? (:unparsable, length(body) + 1) : Tuple(θ)
+        id = get!(ids, key) do
+            v = next_id
+            next_id += 1
+            v
+        end
+        push!(body, string(join(parts[1:(end - 1)], ","), ",", id))
+    end
+    tmp = tempname(dirname(abspath(path)); cleanup=false)
+    open(tmp, "w") do io
+        println(io, join(String.(header), ","))
+        for line in body
+            println(io, line)
+        end
+    end
+    try
+        Base.Filesystem.rename(tmp, path)
+    catch err
+        rm(tmp; force=true)
+        throw(ErrorException("BayesFit: could not rewrite $path ($err); the original file " *
+                             "is unchanged"))
+    end
+    return path
 end
 
 """
