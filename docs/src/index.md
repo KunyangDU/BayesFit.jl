@@ -36,6 +36,7 @@ to_unit
 from_unit
 bounds
 dimension
+validate_theta
 is_free
 is_derived
 parameter_names

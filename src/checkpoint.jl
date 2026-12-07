@@ -142,14 +142,18 @@ function _migrate_checkpoint!(path::AbstractString)
     body = [line for line in lines[2:end] if !isempty(strip(line))]
     # write a sibling file and rename it over the original: an interrupted migration
     # leaves the checkpoint untouched
-    tmp = path * ".migrating"
+    tmp = tempname(dirname(abspath(path)); cleanup=false)
     open(tmp, "w") do io
         println(io, join(vcat(String.(header), "constraints"), ","))
         for line in body
             println(io, line, ",")
         end
     end
-    mv(tmp, path; force=true)
+    try
+        Base.Filesystem.rename(tmp, path)      # atomic replace on POSIX
+    catch
+        mv(tmp, path; force=true)              # fallback (e.g. Windows)
+    end
     return nothing
 end
 

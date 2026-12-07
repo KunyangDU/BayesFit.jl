@@ -65,6 +65,7 @@ export
     CategoricalParameter, DerivedParameter, ParameterSpace, parameter, integer_parameter,
     categorical_parameter, derived_parameter, is_derived,
     is_free, dimension, parameter_names, free_parameters, to_unit, from_unit, bounds,
+    validate_theta,
     # surrogates
     AbstractSurrogateModel, KrigingModel, fit_surrogate, predict,
     # acquisitions

@@ -77,11 +77,20 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
 
     # injected history: reuse known evaluations, and record them so that a later
     # resume from the same checkpoint file does not lose them
+    n_constraints = length(expensive_constraints(objective))
     for entry in strategy.warm_start
         θ, value = entry[1], entry[2]
-        violations = length(entry) == 3 ? collect(Float64, entry[3]) : Float64[]
-        observation = Observation(length(opt.observations) + 1, 0,
-            to_unit(space, θ), θ, value, :ok, nothing, violations)
+        validate_theta(space, θ)
+        isfinite(value) || throw(ArgumentError(
+            "BayesFit: warm_start value for $(θ) is not finite"))
+        raw = length(entry) == 3 ? collect(Float64, entry[3]) : Float64[]
+        # an incomplete or non-finite constraint vector means "unknown", not "feasible"
+        violations = (length(raw) == n_constraints && all(isfinite, raw)) ? raw : Float64[]
+        u = to_unit(space, θ)
+        _search_key(space, u) in Set(_search_key(space, o.u) for o in opt.observations) &&
+            continue                                  # skip repeated history rows
+        observation = Observation(length(opt.observations) + 1, 0, u, θ, value, :ok,
+            nothing, violations)
         push!(opt.observations, observation)
         path === nothing && continue
         _write_checkpoint_line!(path, observation.iteration, 0, observation.theta,
@@ -464,6 +473,7 @@ function _propose_batch!(opt::BayesOptimizer, n::Int)
         u = _propose_one!(opt, acquisition, Xfit, yfit, us, constraint_models, seen)
         u === nothing && break                # search space exhausted
         push!(us, u)
+        push!(seen, _search_key(opt.space, u))   # no repeats inside this batch
     end
     return us
 end
@@ -513,15 +523,21 @@ end
 Record the outcome of evaluating `θ`.
 """
 function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::EvaluationResult)
+    # validate before matching or recording: an out-of-bounds, non-integer or wrongly
+    # fixed parameter vector must not enter the observations
+    validate_theta(opt.space, θ)
     # a hand-built EvaluationResult may be inconsistent: a successful status must carry a
-    # finite value, and a constraint vector only counts when it covers every expensive
-    # constraint (otherwise feasibility is unknown, not partially known)
+    # finite value, a constraint vector only counts when it covers every expensive
+    # constraint with finite numbers (otherwise feasibility is unknown)
     status = result.status
+    status in (:ok, :invalid, :failed) ||
+        throw(ArgumentError("BayesFit: unknown evaluation status $(status)"))
     if status === :ok && !isfinite(result.value)
         status = :invalid
     end
     n_constraints = length(expensive_constraints(opt.objective))
-    violations = length(result.constraints) == n_constraints ?
+    violations = (length(result.constraints) == n_constraints &&
+                  all(isfinite, result.constraints)) ?
                  collect(Float64, result.constraints) : Float64[]
     uθ = to_unit(opt.space, θ)
     if isempty(opt.pending)
@@ -541,7 +557,19 @@ function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::Evaluati
     observation = Observation(length(opt.observations) + 1, current_phase(opt), copy(u),
         float.(θ), result.value, status,
         opt.strategy.keep_outputs ? result.output : nothing, violations)
-    push!(opt.observations, observation)
+    # a repeated delivery of the same point updates its record instead of adding a second
+    # training row (duplicate inputs would make the surrogate fit fail)
+    key = _search_key(opt.space, u)
+    existing = findfirst(o -> _search_key(opt.space, o.u) == key, opt.observations)
+    if existing === nothing
+        push!(opt.observations, observation)
+    else
+        previous = opt.observations[existing]
+        observation = Observation(previous.iteration, previous.phase, previous.u,
+            observation.theta, observation.value, observation.status,
+            observation.output, observation.constraints)
+        opt.observations[existing] = observation
+    end
 
     if opt.strategy.checkpoint !== nothing
         _write_checkpoint_line!(opt.strategy.checkpoint, observation.iteration,
@@ -654,8 +682,10 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
             resize!(opt.pending, before)      # release this wave's proposals
             rethrow()
         end
-        for (θ, result) in zip(pts, results)
-            observation = tell!(opt, θ, result)
+        recorded = [tell!(opt, θ, result) for (θ, result) in zip(pts, results)]
+        # notify only after the whole wave is recorded: a callback that throws cannot
+        # strand the remaining results in the pending queue
+        for observation in recorded
             opt.strategy.on_evaluate === nothing ||
                 opt.strategy.on_evaluate(opt, observation)
         end

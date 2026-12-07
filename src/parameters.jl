@@ -276,3 +276,52 @@ end
 
 isfree_fixed_value(p::FixedParameter) = p.value
 isfree_fixed_value(::AbstractParameter) = NaN      # free / integer / categorical
+
+"""
+    validate_theta(space, θ) -> θ
+
+Check that `θ` is a complete, finite, in-bounds parameter vector for `space`: free
+coordinates inside their bounds (discrete ones on an allowed value), fixed coordinates
+equal to their value, derived coordinates consistent with the free ones. Throws
+`ArgumentError` otherwise. Used before a point is recorded, so a caller cannot smuggle an
+impossible parameter vector into the observations.
+"""
+function validate_theta(space::ParameterSpace, θ::AbstractVector)
+    length(θ) == length(space.parameters) || throw(ArgumentError(
+        "BayesFit: expected $(length(space.parameters)) parameters, got $(length(θ))"))
+    all(isfinite, θ) ||
+        throw(ArgumentError("BayesFit: the parameter vector contains non-finite values"))
+    for i in space.free_indices
+        p = space.parameters[i]
+        v = θ[i]
+        if p isa FreeParameter
+            (p.lower - 1.0e-12 <= v <= p.upper + 1.0e-12) || throw(ArgumentError(
+                "BayesFit: $(p.name) = $v is outside [$(p.lower), $(p.upper)]"))
+        elseif p isa IntegerParameter
+            (p.lower - 1.0e-9 <= v <= p.upper + 1.0e-9 && abs(v - round(v)) <= 1.0e-9) ||
+                throw(ArgumentError("BayesFit: $(p.name) = $v is not an integer in " *
+                                    "$(p.lower):$(p.upper)"))
+        elseif p isa CategoricalParameter
+            (1.0 - 1.0e-9 <= v <= length(p.levels) + 1.0e-9 && abs(v - round(v)) <= 1.0e-9) ||
+                throw(ArgumentError("BayesFit: $(p.name) = $v is not a level index in " *
+                                    "1:$(length(p.levels))"))
+        end
+    end
+    for i in eachindex(θ)
+        p = space.parameters[i]
+        if p isa FixedParameter
+            scale = max(1.0, abs(p.value))
+            abs(θ[i] - p.value) / scale <= 1.0e-9 || throw(ArgumentError(
+                "BayesFit: fixed $(p.name) must be $(p.value), got $(θ[i])"))
+        end
+    end
+    isempty(space.derived_indices) && return θ
+    expected = from_unit(space, to_unit(space, θ))
+    for i in space.derived_indices
+        scale = max(1.0, abs(expected[i]))
+        abs(θ[i] - expected[i]) / scale <= 1.0e-6 || throw(ArgumentError(
+            "BayesFit: derived $(space.parameters[i].name) should be $(expected[i]), " *
+            "got $(θ[i])"))
+    end
+    return θ
+end

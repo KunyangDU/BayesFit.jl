@@ -109,6 +109,94 @@
         @test resume(old; with_constraints=true)[1][3] == Float64[]
     end
 
+    # ── fourth review: parameter vectors are validated before recording ──
+    @testset "invalid parameter vectors are rejected" begin
+        space_f = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:c, 3.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
+            initial_design=1, seed=4, verbose=false)
+        opt = BayesOptimizer(space_f, FunctionObjective(θ -> θ[1]^2), strategy)
+        proposal = ask!(opt)
+        @test_throws ArgumentError tell!(opt, [proposal[1], 9.0], 0.0)   # wrong fixed value
+        @test length(opt.pending) == 1
+        tell!(opt, proposal, 0.5)                                       # the real one
+        @test length(observations(opt)) == 1
+        @test ask!(opt) isa Vector{Float64}                             # and it can continue
+
+        space_r = ParameterSpace(parameter(:x, 0.0, 1.0))
+        opt_r = BayesOptimizer(space_r, FunctionObjective(θ -> θ[1]^2), strategy)
+        @test_throws ArgumentError tell!(opt_r, [2.0], 0.0)             # out of bounds
+
+        # a repeated delivery updates the record instead of duplicating it
+        tell!(opt_r, [0.4], 0.1)
+        tell!(opt_r, [0.4], 0.2)
+        @test length(observations(opt_r)) == 1
+        @test observations(opt_r)[1].value ≈ 0.2
+    end
+
+    @testset "status and constraint values are normalised" begin
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        objective = FunctionObjective(θ -> θ[1])
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
+            initial_design=1, seed=1, verbose=false)
+        opt = BayesOptimizer(space1, objective, strategy)
+        @test_throws ArgumentError tell!(opt, [0.2], EvaluationResult(0.2, :typo, nothing))
+        @test isempty(observations(opt))
+
+        constraints = [ExpensiveConstraint(:a, θ -> θ[1] - 0.5),
+                       ExpensiveConstraint(:b, θ -> θ[1] - 0.9)]
+        opt2 = BayesOptimizer(space1,
+            FunctionObjective(θ -> θ[1]; expensive=constraints), strategy)
+        tell!(opt2, [0.2], 0.2; constraints=[-0.3, NaN])
+        @test isempty(observations(opt2)[1].constraints)     # non-finite -> unknown
+    end
+
+    @testset "warm-start history is validated" begin
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        constraints = [ExpensiveConstraint(:a, θ -> θ[1] - 0.5)]
+        objective = FunctionObjective(θ -> θ[1]; expensive=constraints)
+        strategy(ws) = OptimizationStrategy(KrigingModel,
+            [Phase(ExpectedImprovement(0.0), 1)]; initial_design=1, seed=1, verbose=false,
+            warm_start=ws)
+
+        @test_throws ArgumentError BayesOptimizer(space1, objective,
+            strategy([([0.2], NaN, [-1.0])]))
+        @test_throws ArgumentError BayesOptimizer(space1, objective,
+            strategy([([2.0], 0.1)]))
+
+        # an incomplete constraint vector is unknown; a repeated row is dropped
+        opt = BayesOptimizer(space1, objective,
+            strategy([([0.2], 0.1), ([0.2], 0.3, [-0.1])]))
+        @test length(observations(opt)) == 1
+        @test isempty(observations(opt)[1].constraints)
+    end
+
+    @testset "model-driven batch keeps discrete points distinct" begin
+        discrete = ParameterSpace(integer_parameter(:n, 0, 4))
+        objective = FunctionObjective(θ -> (θ[1] - 2)^2)
+        for refine in (false, true)
+            strategy = OptimizationStrategy(KrigingModel,
+                [Phase(ExpectedImprovement(0.0), 5)]; initial_design=2, seed=1,
+                verbose=false, local_refine=refine)
+            opt = BayesOptimizer(discrete, objective, strategy)
+            tell!(opt, [0.0], 4.0)
+            tell!(opt, [4.0], 4.0)
+            pts = ask!(opt, 3)
+            @test length(pts) == 3
+            @test sort([p[1] for p in pts]) == [1.0, 2.0, 3.0]
+        end
+    end
+
+    @testset "a failing on_evaluate keeps the whole wave" begin
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 4)];
+            initial_design=2, seed=2, verbose=false,
+            on_evaluate=(o, obs) -> error("callback failed"))
+        opt = BayesOptimizer(space2, FunctionObjective(quadratic), strategy)
+        @test_throws ErrorException run_batched!(opt; batch=6,
+            evaluator=pts -> [quadratic(θ) for θ in pts])
+        @test length(observations(opt)) == 6      # every result was recorded
+        @test isempty(opt.pending)                # and nothing is stuck in the queue
+    end
+
     # ── third review: matching, validation, checkpoints, refinement ──────
     @testset "proposal matching is per coordinate" begin
         # a narrow range must not be collapsed by a scale floor of 1
@@ -126,7 +214,8 @@
             initial_design=1, seed=4, verbose=false)
         opt_f = BayesOptimizer(space_f, FunctionObjective(θ -> θ[1]^2), strategy_f)
         proposal = ask!(opt_f)
-        tell!(opt_f, [proposal[1], 9.0], 0.0)      # wrong fixed value
+        # a wrong fixed value is rejected outright, and the proposal stays pending
+        @test_throws ArgumentError tell!(opt_f, [proposal[1], 9.0], 0.0)
         @test length(opt_f.pending) == 1
     end
 
