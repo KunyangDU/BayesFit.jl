@@ -3,8 +3,8 @@
 本文件写给"要调用这个库去完成一次拟合"的 agent。目标是：读完能立刻动手，
 并且知道哪些做法会静默出错。
 
-- 库代码：`src/`（12 个文件，无物理、无调度器依赖）
-- 测试：`test/`（255 个断言）
+- 库代码：`src/`（13 个文件，无物理、无调度器依赖）
+- 测试：`test/`（272 个断言）
 - 典型用例：昂贵（分钟~小时/次）、低维（2–6 维）、无梯度、基本确定性的黑箱优化
 
 ---
@@ -51,7 +51,7 @@
 | 文件 | 内容 | 什么时候需要改 |
 | --- | --- | --- |
 | `BayesFit.jl` | 模块入口、`include`、`export` | 加新文件/导出 |
-| `parameters.jl` | `AbstractParameter`、`FreeParameter`、`FixedParameter`、`ParameterSpace`、`to_unit/from_unit` | 加整型/类别参数 |
+| `parameters.jl` | `FreeParameter` / `FixedParameter` / `IntegerParameter` / `CategoricalParameter` / `DerivedParameter`、`ParameterSpace`、`to_unit/from_unit` | 加新的参数形态（如 one-hot 类别） |
 | `utils.jl` | 正态分布、线性插值、LHS、候选池 | 加采样策略 |
 | `surrogates.jl` | `GaussianProcessModel`（自研 Matérn-5/2）、`KrigingModel`（Surrogates 封装）、`fit_surrogate`、`predict` | 加代理模型 |
 | `acquisitions.jl` | `PoolContext`、EI / EI-plus / UCB / PI、`score` | 加采集函数 |
@@ -65,7 +65,7 @@
 | `io.jl` | `posterior_grid`、`save_object/load_object`、`save_result/load_result`（JLD2） | 改持久化格式 |
 
 依赖方向：`parameters → utils → surrogates/acquisitions/responses/losses/constraints →
-objectives → optimizer → results/checkpoint`。**物理代码永远不进这里。**
+objectives → optimizer → results/checkpoint/io`。**物理代码永远不进这里。**
 
 ---
 
@@ -78,7 +78,6 @@ parameter(:J, 0.6, 1.4)                  # 自由参数
 parameter(:D, 32, 256; scale=:log)       # 对数坐标（要求 lower > 0）
 parameter(:Hz, 0.2)                      # 固定参数：lower == upper
 
-parameter(:D, 32, 128)                    # 见下：整型
 integer_parameter(:D, 32, 128)            # 整型参数（from_unit 四舍五入）
 derived_parameter(:Jzz, θ -> θ[1] * θ[2]) # 绑定/派生：不搜索，由其它参数算出来
 categorical_parameter(:mode, ["ED","XTRG"])  # 类别参数（θ 里存 1-based 索引）
@@ -134,23 +133,25 @@ residuals(l, response, prediction)               # 逐点残差（诊断用）
 总损失 = `Σ wᵢ·(1/Nᵢ)Σ rᵢⱼ² / Σ wᵢ`，**每条目标先内部平均**，所以 100 点曲线不会
 淹没 1 个标量。
 
-### 3.4 约束
+### 3.4 约束（三种，成本依次递增）
+
+| 类型 | 何时判断 | 代价 | 行为 |
+| --- | --- | --- | --- |
+| `FeasibilityConstraint(:name, θ -> Bool/≤0)` | 评估**前**，只看 θ | **0** | 过滤候选，不可行点永远不会被评估 |
+| `ValidityConstraint(:name, out -> Bool/≤0)` | 评估**后**，看输出 | 那次评估（无法避免） | 标 `:invalid`，不进 GP |
+| `ExpensiveConstraint(:name, θ -> 违反量)` | 评估时一起算 | 那次评估（无法避免） | 学出可行边界，采集函数乘 `P(feasible)` |
 
 ```julia
-FeasibilityConstraint(:name, θ -> Bool 或 ≤0 的实数)     # 评估前，零成本
-ValidityConstraint(:name, out -> Bool 或 ≤0 的实数)      # 评估后，看输出
+feasible  = [FeasibilityConstraint(:simplex, θ -> θ[1] + θ[2] - 1.0)]
+validity  = [ValidityConstraint(:converged, out -> out.trunc < 1e-3)]
+expensive = [ExpensiveConstraint(:xmax, θ -> θ[1] - 0.6)]      # 要跑一次才知道
 ```
 
-### 3.4b 昂贵约束（cEI）
-
-```julia
-ExpensiveConstraint(:name, θ -> 违反量)     # ≤0 可行；在评估时才算（要跑一次求解）
-```
-值随评估一起返回（`EvaluationResult`/`tell!` 的 `constraints`），优化器额外拟合一个
-"违反量 GP"，把采集函数乘上可行概率 `Φ(-μ_g/σ_g)`。`run_batched!` 的 evaluator 可以返回
-`(value, constraints)` 元组。**没有约束值时该约束自动失效**。
-
-`best`/`best_parameters` 在存在昂贵约束时只挑可行点（全不可行时才回退到全部点）。
+`ExpensiveConstraint` 的违反量随评估返回（`EvaluationResult` / `tell!` 的 `constraints`；
+`run_batched!` 的 evaluator 可返回 `(value, constraints)` 元组）。优化器为每个约束拟合一个
+"违反量 GP"，把采集函数乘上可行概率 `Φ(-μ_g/σ_g)`，并用**可行观测**的最优值作 EI 的
+incumbent（否则 EI 会一直追不可行区的更优点）。没有约束值时该约束自动失效；
+`best`/`best_parameters` 在有昂贵约束时只挑可行点（全不可行才回退）。
 
 ### 3.5 目标
 
@@ -189,6 +190,9 @@ run_batched!(opt; batch=4, evaluator, on_wave)   -> OptimizationResult
 `ExpectedImprovementPlus()`（可传探索比例）、`UpperConfidenceBound()`（可传 κ）、
 `ProbabilityOfImprovement()`（可传阈值）。
 
+`local_refine=true` + `local_starts=k`：在候选池 top-k 附近对采集函数做局部模式搜索。
+维度 6+ 建议开（随机撒点覆盖不住）；2–3 维几乎无差别。
+
 ### 3.7 便捷入口
 
 ```julia
@@ -196,11 +200,9 @@ optimize(space, objective, strategy; rng=nothing) -> OptimizationResult
 fit(space, forward, responses;
     loss_function=QuadraticLoss(:log10),
     strategy=<默认 3 阶段 4/4/4，initial_design=8>,
-    feasible=[], validity=[], interpolation=:exact, failure_value=1e6)
+    feasible=[], validity=[], expensive=[], interpolation=:exact,
+    failure_value=1e6, repeats=1)
 ```
-
-`local_refine=true`：候选池 top-k 再做采集函数的局部模式搜索（维度 6+ 建议开；
-2–3 维几乎无差别）。
 
 ### 3.8 结果、后验与持久化
 

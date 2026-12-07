@@ -34,6 +34,10 @@ ParameterSpace
 to_unit
 from_unit
 bounds
+is_free
+is_derived
+parameter_names
+free_parameters
 ```
 
 ## Surrogates
@@ -74,11 +78,13 @@ residuals
 ## Constraints
 
 ```@docs
+AbstractConstraint
 FeasibilityConstraint
 ValidityConstraint
 ExpensiveConstraint
 satisfied
 violation
+is_feasible
 ```
 
 ## Objectives
@@ -99,6 +105,7 @@ Batch proposals are available through `ask!(opt, n)`; see the `ask!` docstring b
 ```@docs
 Phase
 OptimizationStrategy
+total_budget
 Observation
 BayesOptimizer
 ask!

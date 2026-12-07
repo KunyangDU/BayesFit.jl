@@ -1,6 +1,6 @@
 # BayesFit
 
-[![Tests](https://img.shields.io/badge/tests-138%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-272%20passing-brightgreen)]()
 [![Julia](https://img.shields.io/badge/julia-%E2%89%A51.9-blue)]()
 
 A small Bayesian-optimization library for **expensive, low-dimensional, deterministic**
@@ -21,9 +21,14 @@ Pkg.develop(path="/Users/dukunyang/本地资料/TNAlgo/projects/BayesFit.jl")
 using BayesFit
 ```
 
-> **Agent-facing guide:** [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) — interfaces,
-> four usage patterns, recommended project layout, pre-flight checks and failure modes.
-> Repository conventions for contributors: [`AGENTS.md`](AGENTS.md).
+> **Documentation map**
+>
+> | File | Audience |
+> | --- | --- |
+> | [`AGENTS.md`](AGENTS.md) | entry point for agents working in this repository |
+> | [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) | full agent guide: interfaces, four usage patterns, project layout, pre-flight checks, failure modes |
+> | `README.md` (this file) | installation and API overview |
+> | `docs/src/index.md` | API reference built by Documenter |
 
 ## Quick start — a scalar oracle
 
@@ -201,7 +206,7 @@ back to random search.
 ## Development
 
 ```bash
-julia --project=. -e 'using Pkg; Pkg.test()'    # 138 tests
+julia --project=. -e 'using Pkg; Pkg.test()'    # 272 tests
 julia --project=docs docs/make.jl               # build the documentation
 ```
 
