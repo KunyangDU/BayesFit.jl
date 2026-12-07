@@ -398,7 +398,7 @@ Convenience wrapper for remote/asynchronous workflows where the value comes back
 plain number (e.g. from a cluster worker) instead of an [`EvaluationResult`](@ref).
 """
 tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, value::Real;
-    status::Symbol=:ok) =
+    status::Symbol=isfinite(value) ? :ok : :invalid) =
     tell!(opt, θ, EvaluationResult(float(value), status, nothing))
 
 """
@@ -415,6 +415,47 @@ function run!(opt::BayesOptimizer)
         observation = tell!(opt, θ, evaluate(opt.objective, θ))
         opt.strategy.on_evaluate === nothing ||
             opt.strategy.on_evaluate(opt, observation)
+        if opt.strategy.max_time !== nothing && time() - opt.started_at >= opt.strategy.max_time
+            opt.stop_reason = :time
+            break
+        end
+    end
+    return result(opt)
+end
+
+"""
+    run_batched!(optimizer; batch = 4, evaluator, on_wave = nothing) -> OptimizationResult
+
+Drive the optimizer in batches, for a site where several evaluations can run at the same
+time (a cluster allocation, a job array, a pool of workers).
+
+`evaluator(θs::Vector{Vector{Float64}}) -> Vector{Float64}` must evaluate the batch and
+return one number per point, in the same order. How that happens — `pmap`, `srun`, a
+handful of subprocesses, a job-array submission plus a poll — is entirely up to the
+caller, which keeps the scheduler out of the library.
+
+`on_wave(optimizer, wave, θs, values)` is an optional callback after each batch.
+Failed evaluations should come back as `NaN` (recorded as invalid) or throw from inside
+the evaluator if the whole batch failed.
+"""
+function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function,
+    on_wave::Union{Nothing,Function}=nothing)
+    batch > 0 || throw(ArgumentError("run_batched!: batch must be positive"))
+    opt.started_at = time()
+    opt.stop_reason = :budget
+    total = total_budget(opt.strategy)
+    wave = 0
+    while length(opt.observations) + length(opt.pending) < total
+        pts = ask!(opt, min(batch, total - length(opt.observations) - length(opt.pending)))
+        isempty(pts) && break
+        wave += 1
+        values = evaluator(pts)
+        length(values) == length(pts) || throw(DimensionMismatch(
+            "run_batched!: evaluator returned $(length(values)) values for $(length(pts)) points"))
+        for (θ, v) in zip(pts, values)
+            tell!(opt, θ, v)
+        end
+        on_wave === nothing || on_wave(opt, wave, pts, values)
         if opt.strategy.max_time !== nothing && time() - opt.started_at >= opt.strategy.max_time
             opt.stop_reason = :time
             break

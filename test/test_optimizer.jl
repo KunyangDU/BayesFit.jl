@@ -185,6 +185,36 @@
         @test_throws Exception ask!(opt2)
     end
 
+    @testset "batched driver" begin
+        strategy = OptimizationStrategy(GaussianProcessModel,
+            [Phase(ExpectedImprovementPlus(0.3), 8)]; initial_design=4, seed=15, verbose=false)
+        opt = BayesOptimizer(space, FunctionObjective(quadratic), strategy)
+
+        waves = Int[]
+        evaluator = pts -> begin
+            push!(waves, length(pts))
+            [quadratic(θ) for θ in pts]          # a stand-in for pmap/srun
+        end
+        res = run_batched!(opt; batch=4, evaluator=evaluator,
+            on_wave=(o, w, pts, vals) -> nothing)
+        @test length(observations(res)) == 12
+        @test res.n_evaluations == 12
+        @test all(==(4), waves[2:end])           # design wave may be smaller
+        @test best_value(res) < 1.0e-2
+        @test isempty(opt.pending)
+
+        # NaN from the evaluator is recorded as an invalid point, not as a good one
+        opt2 = BayesOptimizer(space, FunctionObjective(quadratic), strategy)
+        res2 = run_batched!(opt2; batch=4, evaluator=pts -> fill(NaN, length(pts)))
+        @test res2.n_invalid == 12
+        @test_throws Exception best_parameters(res2)   # nothing succeeded
+
+        # a mismatched evaluator is a programming error
+        opt3 = BayesOptimizer(space, FunctionObjective(quadratic), strategy)
+        @test_throws DimensionMismatch run_batched!(opt3; batch=4,
+            evaluator=pts -> fill(0.0, length(pts) - 1))
+    end
+
     @testset "checkpoint and history files" begin
         dir = mktempdir()
         path = joinpath(dir, "history.csv")

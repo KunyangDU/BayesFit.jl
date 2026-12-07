@@ -96,6 +96,7 @@ BayesOptimizer
 ask!
 tell!
 run!
+run_batched!
 optimize
 fit
 ```

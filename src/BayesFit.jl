@@ -73,7 +73,7 @@ export
     is_feasible,
     # strategy and optimizer
     Phase, OptimizationStrategy, Observation, BayesOptimizer, total_budget,
-    ask!, tell!, run!, best, observations, result,
+    ask!, tell!, run!, run_batched!, best, observations, result,
     # results
     OptimizationResult, best_parameters, best_value, history_table, write_history,
     write_residuals,

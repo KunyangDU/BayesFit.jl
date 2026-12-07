@@ -70,6 +70,14 @@ batch covers distinct regions instead of four copies of the same maximum. Pendin
 proposals count toward the budget, and `tell!` matches each result to its waiting
 proposal.
 
+To drive the whole campaign in waves, pass a batch evaluator — the library never touches
+the scheduler, so the same loop serves `pmap`, `srun`, a job array or a remote queue:
+
+```julia
+res = run_batched!(opt; batch = 4,
+                   evaluator = θs -> my_parallel_evaluation(θs))   # Vector{Float64}, same order
+```
+
 ## Quick start — matching model output to reference data
 
 ```julia
