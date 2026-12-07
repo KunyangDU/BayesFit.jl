@@ -1,0 +1,81 @@
+"""
+    BayesFit
+
+A small, dependency-light Bayesian optimization library for expensive, noisy-free,
+low-dimensional black-box problems, written in an object-oriented style.
+
+The package knows nothing about the physics of the problem it is applied to. A user
+supplies
+
+  * a [`ParameterSpace`](@ref) — what to optimize over,
+  * an [`AbstractObjective`](@ref) — how to evaluate a point, and
+  * an [`OptimizationStrategy`](@ref) — how to spend the evaluation budget.
+
+Two objectives are provided: [`FunctionObjective`](@ref) for a plain scalar oracle, and
+[`ResponseObjective`](@ref) for matching model output against reference data
+([`CurveResponse`](@ref) / [`ScalarResponse`](@ref)).
+
+# Quick start
+
+```julia
+using BayesFit
+
+space = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:y, 0.0, 1.0))
+strategy = OptimizationStrategy(
+    KrigingModel,
+    [Phase(ExpectedImprovementPlus(0.5), 8),
+     Phase(ExpectedImprovementPlus(0.1), 4),
+     Phase(ExpectedImprovement(0.0), 4)];
+    initial_design = 8)
+
+res = optimize(space, FunctionObjective(u -> (u[1] - 0.3)^2 + (u[2] - 0.7)^2), strategy)
+best_parameters(res)   # ≈ [0.3, 0.7]
+```
+"""
+module BayesFit
+
+using LinearAlgebra
+using Printf
+using Random
+using Statistics
+
+import Surrogates
+
+include("parameters.jl")
+include("utils.jl")
+include("surrogates.jl")
+include("acquisitions.jl")
+include("responses.jl")
+include("losses.jl")
+include("constraints.jl")
+include("objectives.jl")
+include("optimizer.jl")
+include("results.jl")
+
+export
+    # parameters
+    AbstractParameter, FixedParameter, FreeParameter, ParameterSpace, parameter,
+    is_free, dimension, parameter_names, free_parameters, to_unit, from_unit, bounds,
+    # surrogates
+    AbstractSurrogateModel, GaussianProcessModel, KrigingModel, fit_surrogate, predict,
+    # acquisitions
+    AbstractAcquisition, ExpectedImprovement, ExpectedImprovementPlus,
+    UpperConfidenceBound, ProbabilityOfImprovement, PoolContext, score,
+    # responses
+    AbstractResponse, CurveResponse, ScalarResponse, predictions, residuals,
+    # losses
+    AbstractLoss, QuadraticLoss, loss,
+    # constraints
+    AbstractConstraint, FeasibilityConstraint, ValidityConstraint, satisfied,
+    # objectives
+    AbstractObjective, FunctionObjective, ResponseObjective, evaluate, is_feasible,
+    # strategy and optimizer
+    Phase, OptimizationStrategy, Observation, BayesOptimizer, total_budget,
+    ask!, tell!, run!, best, observations, result,
+    # results
+    OptimizationResult, best_parameters, best_value, history_table, write_history,
+    write_residuals,
+    # convenience
+    optimize, fit
+
+end # module

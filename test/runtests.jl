@@ -1,0 +1,11 @@
+using Test
+using BayesFit
+
+@testset "BayesFit" begin
+    include("test_parameters.jl")
+    include("test_responses.jl")
+    include("test_losses.jl")
+    include("test_acquisitions.jl")
+    include("test_optimizer.jl")
+    include("test_constraints.jl")
+end

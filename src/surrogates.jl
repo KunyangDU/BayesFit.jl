@@ -1,0 +1,193 @@
+# ────────────────────────────────────────────────────────────────────────────
+# Surrogate models (Gaussian-process regressors)
+# ────────────────────────────────────────────────────────────────────────────
+
+"""
+    AbstractSurrogateModel
+
+Supertype of the surrogate models used by [`BayesOptimizer`](@ref).
+Concrete models are fitted on the unit cube and expose [`predict`](@ref).
+"""
+abstract type AbstractSurrogateModel end
+
+# ── built-in Matern-5/2 Gaussian process ────────────────────────────────────
+const SQRT5 = sqrt(5.0)
+
+matern52(a::Vector{Float64}, b::Vector{Float64}, ℓ::Vector{Float64}) = begin
+    s = 0.0
+    @inbounds for k in eachindex(ℓ)
+        δ = (a[k] - b[k]) / ℓ[k]
+        s += δ * δ
+    end
+    r = sqrt(s)
+    (1.0 + SQRT5 * r + 5.0 * r * r / 3.0) * exp(-SQRT5 * r)
+end
+
+function matern52_matrix(X::Vector{Vector{Float64}}, ℓ::Vector{Float64})
+    n = length(X)
+    d = length(ℓ)
+    K = Matrix{Float64}(undef, n, n)
+    @inbounds for j in 1:n, i in 1:n
+        s = 0.0
+        for k in 1:d
+            δ = (X[i][k] - X[j][k]) / ℓ[k]
+            s += δ * δ
+        end
+        r = sqrt(s)
+        K[i, j] = (1.0 + SQRT5 * r + 5.0 * r * r / 3.0) * exp(-SQRT5 * r)
+    end
+    return K
+end
+
+"""
+    GaussianProcessModel
+
+Zero-mean Matern-5/2 ARD Gaussian process with a constant mean, fitted by maximizing the
+log marginal likelihood with a derivative-free pattern search. Requires no external
+dependencies.
+"""
+struct GaussianProcessModel <: AbstractSurrogateModel
+    X::Vector{Vector{Float64}}
+    y::Vector{Float64}
+    mean_y::Float64
+    std_y::Float64
+    lengthscales::Vector{Float64}
+    signal_variance::Float64
+    noise_variance::Float64
+    chol::LowerTriangular{Float64,Matrix{Float64}}
+    alpha::Vector{Float64}
+end
+
+"""
+    KrigingModel
+
+Wrapper around `Surrogates.Kriging`, which fits the correlation lengths by maximum
+likelihood. Preferred when Surrogates.jl is available.
+"""
+struct KrigingModel <: AbstractSurrogateModel
+    model::Any
+    mean_y::Float64
+    std_y::Float64
+    y::Vector{Float64}
+end
+
+# ── fitting ────────────────────────────────────────────────────────────────
+function _gp_loglikelihood(h::Vector{Float64}, X::Vector{Vector{Float64}},
+    y::Vector{Float64}, d::Int)
+    ℓ = exp.(h[1:d])
+    σf = exp(h[d + 1])
+    σn = exp(h[d + 2])
+    (σf > 1.0e-6 && σn > 1.0e-12) || return Inf
+    n = length(y)
+    K = matern52_matrix(X, ℓ) .* (σf * σf)
+    @inbounds for i in 1:n
+        K[i, i] += σn * σn + 1.0e-10
+    end
+    F = cholesky(Symmetric(K); check=false)
+    issuccess(F) || return Inf
+    L = F.L
+    α = L' \ (L \ y)
+    return 0.5 * dot(y, α) + sum(log.(diag(L))) + 0.5 * n * log(2π)
+end
+
+function _pattern_search(f, x0::Vector{Float64}; step::Float64=0.4,
+    tolerance::Float64=1.0e-3, max_iterations::Int=400)
+    x = copy(x0)
+    fx = f(x)
+    st = step
+    it = 0
+    while it < max_iterations && st > tolerance
+        improved = false
+        for i in eachindex(x)
+            for s in (st, -st)
+                xnew = copy(x)
+                xnew[i] += s
+                fnew = f(xnew)
+                if fnew < fx
+                    x, fx = xnew, fnew
+                    improved = true
+                    break
+                end
+            end
+        end
+        improved || (st *= 0.5)
+        it += 1
+    end
+    return x, fx
+end
+
+"""
+    fit_surrogate(::Type{<:AbstractSurrogateModel}, X, y; rng) -> AbstractSurrogateModel
+
+Fit a surrogate to the unit-cube design `X` with observations `y`.
+"""
+function fit_surrogate(::Type{GaussianProcessModel}, X::Vector{Vector{Float64}},
+    y::Vector{Float64}; rng::AbstractRNG=Random.MersenneTwister(0), restarts::Int=4)
+    n = length(y)
+    d = length(X[1])
+    mean_y = mean(y)
+    std_y = std(y)
+    std_y = std_y < 1.0e-12 ? 1.0 : std_y
+    ys = (y .- mean_y) ./ std_y
+
+    best_h = Float64[]
+    best_v = Inf
+    for r in 0:restarts
+        h0 = r == 0 ? vcat(fill(log(0.3), d), log(1.0), log(1.0e-2)) :
+             vcat(fill(log(exp(randn(rng) * 0.8) * 0.4), d),
+            log(exp(randn(rng) * 0.5)), log(exp(randn(rng) * 1.5) * 1.0e-2))
+        h, v = _pattern_search(h -> _gp_loglikelihood(h, X, ys, d), h0)
+        if v < best_v
+            best_v = v
+            best_h = h
+        end
+    end
+
+    ℓ = exp.(best_h[1:d])
+    σf = exp(best_h[d + 1])
+    σn = exp(best_h[d + 2])
+    K = matern52_matrix(X, ℓ) .* (σf * σf)
+    @inbounds for i in 1:n
+        K[i, i] += σn * σn + 1.0e-10
+    end
+    F = cholesky(Symmetric(K))
+    L = F.L
+    α = L' \ (L \ ys)
+    return GaussianProcessModel(X, ys, mean_y, std_y, ℓ, σf, σn, L, α)
+end
+
+function fit_surrogate(::Type{KrigingModel}, X::Vector{Vector{Float64}},
+    y::Vector{Float64}; rng::AbstractRNG=Random.MersenneTwister(0), kwargs...)
+    d = length(X[1])
+    mean_y = mean(y)
+    std_y = std(y)
+    std_y = std_y < 1.0e-12 ? 1.0 : std_y
+    ys = (y .- mean_y) ./ std_y
+    model = Surrogates.Kriging(X, ys, zeros(d), ones(d))
+    return KrigingModel(model, mean_y, std_y, ys)
+end
+
+# ── prediction ──────────────────────────────────────────────────────────────
+"Predictive mean and standard deviation at a unit-cube point."
+function predict(m::GaussianProcessModel, x::Vector{Float64})
+    k = [matern52(x, xi, m.lengthscales) for xi in m.X]
+    v = m.chol \ k
+    μ = dot(k, m.alpha)
+    σ2 = m.signal_variance^2 - dot(v, v)
+    return m.mean_y + m.std_y * μ, m.std_y * sqrt(max(σ2, 1.0e-12))
+end
+
+function predict(m::KrigingModel, x::Vector{Float64})
+    μ = m.model(x)
+    σ = try
+        Surrogates.std_error_at_point(m.model, x)
+    catch
+        0.0
+    end
+    return m.mean_y + m.std_y * μ, m.std_y * max(float(σ), 1.0e-12)
+end
+
+Base.show(io::IO, m::GaussianProcessModel) =
+    print(io, "GaussianProcessModel(n=", length(m.y), ", d=", length(m.lengthscales), ")")
+Base.show(io::IO, m::KrigingModel) =
+    print(io, "KrigingModel(n=", length(m.y), ")")
