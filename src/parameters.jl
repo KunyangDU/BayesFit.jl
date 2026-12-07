@@ -295,14 +295,19 @@ function validate_theta(space::ParameterSpace, θ::AbstractVector)
         p = space.parameters[i]
         v = θ[i]
         if p isa FreeParameter
-            (p.lower - 1.0e-12 <= v <= p.upper + 1.0e-12) || throw(ArgumentError(
+            # tolerance proportional to the interval, so a narrow range is not widened by
+            # a fixed absolute slack; a log coordinate must be strictly positive
+            slack = 1.0e-9 * (p.upper - p.lower)
+            (p.lower - slack <= v <= p.upper + slack) || throw(ArgumentError(
                 "BayesFit: $(p.name) = $v is outside [$(p.lower), $(p.upper)]"))
+            (p.scale !== :log || v > 0) || throw(ArgumentError(
+                "BayesFit: log-scaled $(p.name) must be positive, got $v"))
         elseif p isa IntegerParameter
-            (p.lower - 1.0e-9 <= v <= p.upper + 1.0e-9 && abs(v - round(v)) <= 1.0e-9) ||
+            (p.lower <= v <= p.upper && v == round(v)) ||
                 throw(ArgumentError("BayesFit: $(p.name) = $v is not an integer in " *
                                     "$(p.lower):$(p.upper)"))
         elseif p isa CategoricalParameter
-            (1.0 - 1.0e-9 <= v <= length(p.levels) + 1.0e-9 && abs(v - round(v)) <= 1.0e-9) ||
+            (1 <= v <= length(p.levels) && v == round(v)) ||
                 throw(ArgumentError("BayesFit: $(p.name) = $v is not a level index in " *
                                     "1:$(length(p.levels))"))
         end
@@ -310,16 +315,16 @@ function validate_theta(space::ParameterSpace, θ::AbstractVector)
     for i in eachindex(θ)
         p = space.parameters[i]
         if p isa FixedParameter
-            scale = max(1.0, abs(p.value))
-            abs(θ[i] - p.value) / scale <= 1.0e-9 || throw(ArgumentError(
+            tolerance = 1.0e-9 * max(abs(p.value), 1.0e-300)
+            abs(θ[i] - p.value) <= tolerance || throw(ArgumentError(
                 "BayesFit: fixed $(p.name) must be $(p.value), got $(θ[i])"))
         end
     end
     isempty(space.derived_indices) && return θ
     expected = from_unit(space, to_unit(space, θ))
     for i in space.derived_indices
-        scale = max(1.0, abs(expected[i]))
-        abs(θ[i] - expected[i]) / scale <= 1.0e-6 || throw(ArgumentError(
+        tolerance = 1.0e-6 * max(abs(expected[i]), 1.0e-300)
+        abs(θ[i] - expected[i]) <= tolerance || throw(ArgumentError(
             "BayesFit: derived $(space.parameters[i].name) should be $(expected[i]), " *
             "got $(θ[i])"))
     end

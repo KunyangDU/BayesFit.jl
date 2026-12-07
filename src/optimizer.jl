@@ -54,6 +54,23 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
     strategy::OptimizationStrategy{S}; rng::Union{Nothing,Random.AbstractRNG}=nothing) where {S}
     rng === nothing && (rng = Random.MersenneTwister(strategy.seed))
 
+    # validate and merge the injected history *first*: a rejected entry must not leave a
+    # migrated or partially appended checkpoint behind
+    n_constraints = length(expensive_constraints(objective))
+    history = Dict{Any,Tuple{Vector{Float64},Float64,Vector{Float64}}}()
+    order = Any[]
+    for entry in strategy.warm_start
+        θ, value = entry[1], entry[2]
+        validate_theta(space, θ)
+        isfinite(value) || throw(ArgumentError(
+            "BayesFit: warm_start value for $(θ) is not finite"))
+        raw = length(entry) == 3 ? collect(Float64, entry[3]) : Float64[]
+        violations = (length(raw) == n_constraints && all(isfinite, raw)) ? raw : Float64[]
+        key = _search_key(space, to_unit(space, θ))
+        key in order || push!(order, key)
+        history[key] = (θ, value, violations)      # a repeated point keeps the latest row
+    end
+
     path = strategy.checkpoint
     if path !== nothing
         if !isfile(path)
@@ -77,18 +94,9 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
 
     # injected history: reuse known evaluations, and record them so that a later
     # resume from the same checkpoint file does not lose them
-    n_constraints = length(expensive_constraints(objective))
-    for entry in strategy.warm_start
-        θ, value = entry[1], entry[2]
-        validate_theta(space, θ)
-        isfinite(value) || throw(ArgumentError(
-            "BayesFit: warm_start value for $(θ) is not finite"))
-        raw = length(entry) == 3 ? collect(Float64, entry[3]) : Float64[]
-        # an incomplete or non-finite constraint vector means "unknown", not "feasible"
-        violations = (length(raw) == n_constraints && all(isfinite, raw)) ? raw : Float64[]
+    for key in order
+        θ, value, violations = history[key]
         u = to_unit(space, θ)
-        _search_key(space, u) in Set(_search_key(space, o.u) for o in opt.observations) &&
-            continue                                  # skip repeated history rows
         observation = Observation(length(opt.observations) + 1, 0, u, θ, value, :ok,
             nothing, violations)
         push!(opt.observations, observation)
@@ -518,17 +526,13 @@ function ask!(opt::BayesOptimizer, n::Integer)
 end
 
 """
-    tell!(optimizer, θ, result::EvaluationResult)
+    _validate_result(opt, result) -> EvaluationResult
 
-Record the outcome of evaluating `θ`.
+Normalise one evaluation result: reject an undefined status, downgrade a successful
+status without a finite value to `:invalid`, and treat a constraint vector that does not
+cover every expensive constraint (or contains non-finite entries) as unknown.
 """
-function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::EvaluationResult)
-    # validate before matching or recording: an out-of-bounds, non-integer or wrongly
-    # fixed parameter vector must not enter the observations
-    validate_theta(opt.space, θ)
-    # a hand-built EvaluationResult may be inconsistent: a successful status must carry a
-    # finite value, a constraint vector only counts when it covers every expensive
-    # constraint with finite numbers (otherwise feasibility is unknown)
+function _validate_result(opt::BayesOptimizer, result::EvaluationResult)
     status = result.status
     status in (:ok, :invalid, :failed) ||
         throw(ArgumentError("BayesFit: unknown evaluation status $(status)"))
@@ -539,6 +543,21 @@ function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::Evaluati
     violations = (length(result.constraints) == n_constraints &&
                   all(isfinite, result.constraints)) ?
                  collect(Float64, result.constraints) : Float64[]
+    return EvaluationResult(result.value, status, result.output, violations)
+end
+
+"""
+    tell!(optimizer, θ, result::EvaluationResult)
+
+Record the outcome of evaluating `θ`.
+"""
+function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::EvaluationResult)
+    # validate before matching or recording: an out-of-bounds, non-integer or wrongly
+    # fixed parameter vector must not enter the observations
+    validate_theta(opt.space, θ)
+    result = _validate_result(opt, result)
+    status = result.status
+    violations = result.constraints
     uθ = to_unit(opt.space, θ)
     if isempty(opt.pending)
         u = uθ
@@ -677,7 +696,7 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
             values = evaluator(pts)
             length(values) == length(pts) || throw(DimensionMismatch(
                 "run_batched!: evaluator returned $(length(values)) values for $(length(pts)) points"))
-            results = [_batch_result(v) for v in values]     # validate the whole wave first
+            results = [_validate_result(opt, _batch_result(v)) for v in values]
         catch
             resize!(opt.pending, before)      # release this wave's proposals
             rethrow()

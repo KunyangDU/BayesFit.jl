@@ -116,8 +116,15 @@ function resume(path::AbstractString; names::Union{Nothing,Vector{Symbol}}=nothi
         checkpoint.names == expected || throw(ArgumentError(
             "BayesFit: checkpoint columns $(checkpoint.names) do not match the search space $(expected)"))
     end
-    rows = Tuple[]
+    # a point may have several rows (a repeated delivery, a correction, or an earlier
+    # success that was later marked invalid): keep only the latest row per point, then
+    # filter by status, so a stale success cannot be resurrected by a resume
+    latest = Dict{Tuple,Int}()
     for i in eachindex(checkpoint.value)
+        latest[Tuple(checkpoint.theta[i])] = i
+    end
+    rows = Tuple[]
+    for i in sort(collect(values(latest)))
         checkpoint.status[i] in statuses || continue
         push!(rows, with_constraints ?
               (checkpoint.theta[i], checkpoint.value[i], checkpoint.constraints[i]) :
@@ -149,10 +156,15 @@ function _migrate_checkpoint!(path::AbstractString)
             println(io, line, ",")
         end
     end
+    # Base.Filesystem.rename is the OS rename: it replaces the target atomically on POSIX.
+    # If it fails, leave the original untouched and report the problem instead of falling
+    # back to a delete-then-copy that could lose the checkpoint.
     try
-        Base.Filesystem.rename(tmp, path)      # atomic replace on POSIX
-    catch
-        mv(tmp, path; force=true)              # fallback (e.g. Windows)
+        Base.Filesystem.rename(tmp, path)
+    catch err
+        rm(tmp; force=true)
+        throw(ErrorException("BayesFit: could not replace $path with the migrated " *
+                             "checkpoint ($err); the original file is unchanged"))
     end
     return nothing
 end
@@ -168,10 +180,10 @@ function _write_checkpoint_line!(path::AbstractString, iteration::Int, phase::In
     open(path, "a") do io
         print(io, iteration, ",", phase, ",")
         for v in θ
-            @printf(io, "%.10g,", v)
+            @printf(io, "%.17g,", v)          # round-trips a Float64 exactly
         end
-        @printf(io, "%.10g,%s,%.3f,", value, status, elapsed)
-        println(io, join((@sprintf("%.6g", c) for c in constraints), ";"))
+        @printf(io, "%.17g,%s,%.3f,", value, status, elapsed)
+        println(io, join((@sprintf("%.17g", c) for c in constraints), ";"))
     end
     return nothing
 end

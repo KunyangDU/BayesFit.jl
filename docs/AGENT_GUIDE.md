@@ -179,7 +179,9 @@ expensive = [ExpensiveConstraint(:xmax, θ -> θ[1] - 0.6)]      # 要跑一次�
 incumbent（否则 EI 会一直追不可行区的更优点）。没有约束值时该约束自动失效；
 `best`/`best_parameters` 在有昂贵约束时只挑可行点（全不可行才回退；约束值未知的观测不算可行）。
 `warm_start` 走同一套校验：非有限目标值、越界参数直接报错；重复行会被丢弃。
-检查点会把约束值写进 `constraints` 列，`resume` **默认**返回 `(θ, value, violations)`，
+检查点数值按 `%.17g` 写入，`Float64` 可精确往返（边界点也能恢复）；同一参数点的多行记录
+在 `resume` 时**只保留最后一行**（更正与"后来被判无效"都能正确恢复）。检查点会把约束值写进
+`constraints` 列，`resume` **默认**返回 `(θ, value, violations)`，
 旧文件没有该列时约束值视为"未知"（`with_constraints=false` 可退回旧的两元组）。
 以旧格式文件作 `checkpoint` 续跑时，打开时会先就地迁移到新格式，不会新旧列混写。
 
@@ -230,8 +232,9 @@ run_batched!(opt; batch=4, evaluator, on_wave)   -> OptimizationResult
 不是同一个点）。匹配不上时按实际 θ 记录，不动待评估队列。整数/类别参数在解码后去重，
 所以同一组离散值不会被重复评估（候选池和局部精修用同一套去重规则）。
 
-**回传校验**：`tell!` 先调用 `validate_theta(space, θ)` —— 维度、有限性、边界、整数/类别
-取值、固定值、派生一致性，任何一项不符都**抛错且不写观测**（提案保持待评估）。随后规范化
+**回传校验**：`tell!` 先调用 `validate_theta(space, θ)` —— 维度、有限性、边界（容差与区间
+成比例，窄区间不会被放大）、对数参数必须为正、整数/类别必须严格取整、固定值、派生一致性，
+任何一项不符都**抛错且不写观测**（提案保持待评估）。随后规范化
 `EvaluationResult`：`:ok` 但数值非有限 → 记为 `:invalid`；未定义状态 → 抛错；约束向量长度
 不符或含 `NaN` → 记为"未知"（空向量），不会被当成可行。重复回传同一点会**覆盖**原记录，
 不会产生重复训练坐标。
@@ -266,7 +269,8 @@ JLD2.save_object("runs/posterior.jld2", grid)      # 存对象直接用 JLD2
 save_result(res, "runs/result.jld2")            # 整个结果（含 observations）
 load_result("runs/result.jld2")
 
-# 断点
+# 断点（为什么是 CSV 不是 JLD2：逐行 append 让被杀的作业留下完整前缀；不依赖 Julia 类型
+# 定义，加字段不会让旧文件读不出来；可以 tail/grep/进 pandas。整对象结果才用 JLD2）
 cp = read_checkpoint("checkpoint.csv")   # 列: iteration,phase,<params>,value,status,elapsed,constraints
 rows = resume("checkpoint.csv"; names=parameter_names(space))   # Vector{(θ, value, violations)}
 rows = resume("checkpoint.csv"; with_constraints=true)  # 3 元组，续跑保留昂贵约束值

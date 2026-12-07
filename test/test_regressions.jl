@@ -109,6 +109,84 @@
         @test resume(old; with_constraints=true)[1][3] == Float64[]
     end
 
+    # ── fifth review: whole-batch validation, precedence, precision ──────
+    @testset "batch status errors write nothing" begin
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 3)];
+            initial_design=2, seed=3, verbose=false)
+        opt = BayesOptimizer(space2, FunctionObjective(quadratic), strategy)
+        bad = pts -> [i == 2 ? EvaluationResult(0.0, :typo, nothing) :
+                      EvaluationResult(quadratic(θ), :ok, nothing) for (i, θ) in enumerate(pts)]
+        @test_throws ArgumentError run_batched!(opt; batch=5, evaluator=bad)
+        @test isempty(observations(opt))          # nothing was written
+        @test isempty(opt.pending)                # and nothing is stuck
+        res = run_batched!(opt; batch=2, evaluator=pts -> [quadratic(θ) for θ in pts])
+        @test length(observations(res)) == 5
+    end
+
+    @testset "resume keeps the latest record" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.csv")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 3)];
+            initial_design=1, seed=3, verbose=false, checkpoint=path)
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+        tell!(opt, [0.1], 0.01)
+        tell!(opt, [0.1], 0.04)                   # correction of the same point
+        rows = resume(path; names=parameter_names(space1))
+        @test length(rows) == 1
+        @test rows[1][2] ≈ 0.04
+
+        # a later invalid record must not resurrect the earlier success
+        tell!(opt, [0.5], 0.25)
+        tell!(opt, [0.5], EvaluationResult(0.25, :invalid, nothing))
+        rows = resume(path; names=parameter_names(space1))
+        @test all(r -> !(r[1][1] ≈ 0.5), rows)
+    end
+
+    @testset "checkpoint round-trips a boundary value" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.csv")
+        lower = 0.123456789049
+        space1 = ParameterSpace(parameter(:x, lower, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
+            initial_design=1, seed=3, verbose=false, checkpoint=path)
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+        tell!(opt, [lower], 0.0)                  # exactly on the boundary
+        rows = resume(path; names=parameter_names(space1))
+        @test rows[1][1][1] == lower              # exact round trip
+        # and the resumed history is accepted
+        strategy2 = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
+            initial_design=1, seed=3, verbose=false, warm_start=rows)
+        @test BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy2) isa
+              BayesOptimizer
+    end
+
+    @testset "narrow and log ranges reject bad coordinates" begin
+        narrow = ParameterSpace(parameter(:x, 1.0e-12, 2.0e-12),
+            parameter(:l, 1.0e-3, 1.0e2; scale=:log), integer_parameter(:n, 1, 3))
+        @test_throws ArgumentError validate_theta(narrow, [2.5e-12, 1.0, 2.0])
+        @test_throws ArgumentError validate_theta(narrow, [1.5e-12, 0.0, 2.0])
+        @test_throws ArgumentError validate_theta(narrow, [1.5e-12, 1.0, 2.0000000005])
+        validate_theta(narrow, [1.0e-12, 1.0e-3, 2.0])
+    end
+
+    @testset "a rejected constructor leaves the checkpoint alone" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.csv")
+        open(path, "w") do io
+            println(io, "iteration,phase,x,value,status,elapsed")
+            println(io, "1,0,0.5,0.2,ok,1.0")
+        end
+        before = read(path, String)
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
+            initial_design=1, seed=1, verbose=false, checkpoint=path,
+            warm_start=[([0.3], 0.1), ([2.0], 0.2)])       # second entry is out of bounds
+        @test_throws ArgumentError BayesOptimizer(space1,
+            FunctionObjective(θ -> θ[1]^2), strategy)
+        @test read(path, String) == before
+    end
+
     # ── fourth review: parameter vectors are validated before recording ──
     @testset "invalid parameter vectors are rejected" begin
         space_f = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:c, 3.0))
@@ -163,11 +241,12 @@
         @test_throws ArgumentError BayesOptimizer(space1, objective,
             strategy([([2.0], 0.1)]))
 
-        # an incomplete constraint vector is unknown; a repeated row is dropped
+        # a repeated row keeps the latest one, with its constraint values
         opt = BayesOptimizer(space1, objective,
             strategy([([0.2], 0.1), ([0.2], 0.3, [-0.1])]))
         @test length(observations(opt)) == 1
-        @test isempty(observations(opt)[1].constraints)
+        @test observations(opt)[1].value ≈ 0.3
+        @test observations(opt)[1].constraints == [-0.1]
     end
 
     @testset "model-driven batch keeps discrete points distinct" begin
