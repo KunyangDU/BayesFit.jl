@@ -227,7 +227,8 @@ run_batched!(opt; batch=4, evaluator, on_wave)   -> OptimizationResult
 `local_refine=true` + `local_starts=k`：在候选池 top-k 附近对采集函数做局部模式搜索。
 维度 6+ 建议开（随机撒点覆盖不住）；2–3 维几乎无差别。
 
-**提案与回传的匹配**：待评估队列同时保存"代理用的单位坐标 `u`"和"发出去的物理 θ"。
+**提案与回传的匹配**：待评估队列同时保存"代理用的单位坐标 `u`"、"发出去的物理 θ"和"选点
+时用的阶段"（三者都是副本，调用方改了返回向量也不影响）。
 `tell!` 先按**物理 θ 精确相等**匹配（原样回传必定命中，即使 `[1e12, 1e12+1]` 这种大偏置
 小跨度），再退回逐坐标判定：连续参数比较归一化坐标，整数/类别比较解码值，固定/派生值
 必须与提案一致。匹配不上时按实际 θ 记录，不动待评估队列。整数/类别参数在解码后去重
@@ -235,8 +236,10 @@ run_batched!(opt; batch=4, evaluator, on_wave)   -> OptimizationResult
 
 **写入顺序**：`tell!` 是"校验 → 提交检查点 → 更新内存/队列"。检查点以整个文件原子替换
 的方式提交（临时文件 + rename），写失败时内存、队列、旧文件都不变；批量驱动会把整批
-结果**暂存**在优化器里，提交失败后重试只重写检查点，**不会重新评估**。观测身份用
-`iteration` 编号：同一观测的更正沿用原编号，`resume` 按编号取最后一行。
+结果**暂存**在优化器里，提交失败后重试只重写检查点，**不会重新评估**，并补发
+`on_evaluate`/`on_wave`。观测身份用 `obs_id`（= 分配时的编号）：同一观测的更正沿用原编号，
+`resume` 对新格式按 `obs_id` 取最后一行，**旧格式没有编号，按精确物理点恢复**（避免把不同
+点在复用编号下误合并）。
 
 **回传校验**：`tell!` 先调用 `validate_theta(space, θ)` —— 维度、有限性、边界（容差与区间
 成比例，窄区间不会被放大）、对数参数必须为正、整数/类别必须严格取整、固定值、派生一致性，
@@ -277,7 +280,9 @@ load_result("runs/result.jld2")
 
 # 断点（为什么是 CSV 不是 JLD2：逐行 append 让被杀的作业留下完整前缀；不依赖 Julia 类型
 # 定义，加字段不会让旧文件读不出来；可以 tail/grep/进 pandas。整对象结果才用 JLD2）
-cp = read_checkpoint("checkpoint.csv")   # 列: iteration,phase,<params>,value,status,elapsed,constraints
+cp = read_checkpoint("checkpoint.csv")
+# 列: iteration,phase,<params>,value,status,elapsed,constraints,obs_id
+#   obs_id 是稳定记录编号（更正的观测沿用原编号）；旧文件没有这一列
 rows = resume("checkpoint.csv"; names=parameter_names(space))   # Vector{(θ, value, violations)}
 rows = resume("checkpoint.csv"; with_constraints=true)  # 3 元组，续跑保留昂贵约束值
 strategy = OptimizationStrategy(...; warm_start=rows, checkpoint="new.csv")

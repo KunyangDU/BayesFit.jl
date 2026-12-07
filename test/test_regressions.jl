@@ -109,6 +109,84 @@
         @test resume(old; with_constraints=true)[1][3] == Float64[]
     end
 
+    # ── seventh review: physical identity, old ids, callbacks, phases ────
+    @testset "dedupe uses the physical point" begin
+        # only two Float64 values exist in this interval
+        space = ParameterSpace(parameter(:x, 1.0, nextfloat(1.0)))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 4)];
+            initial_design=6, seed=2, verbose=false)
+        opt = BayesOptimizer(space, FunctionObjective(θ -> θ[1]^2), strategy)
+        pts = ask!(opt, 6)
+        @test length(pts) == 2
+        @test length(unique([p[1] for p in pts])) == 2
+
+        # mutating a returned vector does not corrupt the stored proposal
+        space_tiny = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy_tiny = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
+            initial_design=1, seed=2, verbose=false)
+        opt_tiny = BayesOptimizer(space_tiny, FunctionObjective(θ -> θ[1]^2), strategy_tiny)
+        returned = ask!(opt_tiny)
+        stored = copy(opt_tiny.pending[1][2])
+        returned[1] = 0.1
+        tell!(opt_tiny, returned, 0.01)
+        @test opt_tiny.pending[1][2] == stored          # the proposal is untouched
+        @test observations(opt_tiny)[1].theta[1] ≈ 0.1
+        @test observations(opt_tiny)[1].u ≈ to_unit(space_tiny, [0.1])
+    end
+
+    @testset "old files merge by point, new files by id" begin
+        dir = mktempdir()
+        old = joinpath(dir, "old.csv")
+        open(old, "w") do io
+            println(io, "iteration,phase,x,value,status,elapsed")
+            println(io, "1,0,0.2,0.1,ok,1.0")
+            println(io, "1,0,0.8,0.2,ok,2.0")       # same iteration, different point
+        end
+        rows = resume(old; names=parameter_names(ParameterSpace(parameter(:x, 0.0, 1.0))))
+        @test length(rows) == 2                     # both kept: no stable id to merge on
+
+        new = joinpath(dir, "new.csv")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
+            initial_design=1, seed=2, verbose=false, checkpoint=new)
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+        tell!(opt, [0.2], 0.1)
+        tell!(opt, [0.2], 0.15)                     # correction: same id
+        tell!(opt, [0.2], EvaluationResult(0.15, :invalid, nothing))
+        @test isempty(resume(new; names=parameter_names(space1)))
+    end
+
+    @testset "a staged retry still fires the callbacks" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.csv")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        fired = Int[]
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 4)];
+            initial_design=2, seed=9, verbose=false, checkpoint=path,
+            on_evaluate=(o, obs) -> push!(fired, obs.iteration))
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+        waves = Int[]
+        evaluator = pts -> [θ[1]^2 for θ in pts]
+        rm(path); mkdir(path)
+        @test_throws Exception run_batched!(opt; batch=6, evaluator=evaluator,
+            on_wave=(o, w, pts, vals) -> push!(waves, w))
+        @test isempty(fired)                        # nothing was committed: no notification
+        rm(path; force=true)
+        run_batched!(opt; batch=6, evaluator=evaluator,
+            on_wave=(o, w, pts, vals) -> push!(waves, w))
+        @test length(fired) == 6
+        @test waves == [1]
+    end
+
+    @testset "a wave crossing a phase records the proposal phase" begin
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 4)];
+            initial_design=2, seed=4, verbose=false)
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+        res = run_batched!(opt; batch=6, evaluator=pts -> [θ[1]^2 for θ in pts])
+        @test [o.phase for o in observations(res)] == [0, 0, 1, 1, 1, 1]
+    end
+
     # ── sixth review: proposal identity, commit path, staging ────────────
     @testset "a proposal round-trips through ask!/tell!" begin
         # large offset, small span: the physical round trip must still identify the
@@ -147,16 +225,24 @@
             initial_design=1, seed=3, verbose=false, checkpoint=path)
         opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
         tell!(opt, [0.4], 0.01)
-        tell!(opt, [nextfloat(0.4)], 0.02)          # a correction with a float wobble
+        tell!(opt, [0.4], 0.02)                     # same physical point: a correction
         @test length(observations(opt)) == 1
+        @test observations(opt)[1].value ≈ 0.02
         rows = resume(path; names=parameter_names(space1))
         @test length(rows) == 1
         @test rows[1][2] ≈ 0.02                     # same latest value as in memory
 
+        # a neighbouring Float64 is a different parameter point, not a correction
+        tell!(opt, [nextfloat(0.4)], 0.03)
+        @test length(observations(opt)) == 2
+        @test length(resume(path; names=parameter_names(space1))) == 2
+
+        # invalidating the corrected point removes it from a resume
         tell!(opt, [0.4], EvaluationResult(0.02, :invalid, nothing))
-        @test length(observations(opt)) == 1
         @test observations(opt)[1].status === :invalid
-        @test isempty(resume(path; names=parameter_names(space1)))
+        rows = resume(path; names=parameter_names(space1))
+        @test length(rows) == 1
+        @test rows[1][1][1] == nextfloat(0.4)
     end
 
     @testset "checkpoint write failure stages the wave" begin

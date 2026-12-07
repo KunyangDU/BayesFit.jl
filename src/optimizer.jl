@@ -45,13 +45,14 @@ mutable struct BayesOptimizer{S<:AbstractSurrogateModel}
     nrejected::Int
     design_pool::Vector{Vector{Float64}}
     design_attempts::Int
-    # proposed but not yet evaluated: the unit-cube point the surrogate used and the
-    # physical parameters that were handed to the caller
-    pending::Vector{Tuple{Vector{Float64},Vector{Float64}}}
+    # proposed but not yet evaluated: (unit-cube point, physical parameters handed to the
+    # caller, phase that was used to choose it); the vectors are independent copies
+    pending::Vector{Tuple{Vector{Float64},Vector{Float64},Int}}
     next_iteration::Int
-    # results that are evaluated but not yet committed to the checkpoint: a failed write
-    # keeps them (and their proposals) so a retry does not re-run the evaluator
-    uncommitted::Vector{Tuple{Observation,Any,Any,Float64}}
+    # evaluated-but-not-yet-committed wave: a failed write keeps it (with its proposals,
+    # points and raw values) so a retry re-writes the checkpoint without re-evaluating and
+    # still fires the notifications
+    uncommitted::Any
     started_at::Float64
     stop_reason::Symbol
 end
@@ -94,7 +95,7 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
 
     opt = BayesOptimizer{S}(space, objective, strategy, rng, Observation[],
         0, Vector{Vector{Float64}}(), 0,
-        Tuple{Vector{Float64},Vector{Float64}}[], next_iteration, Tuple{Observation,Any,Any,Float64}[],
+        Tuple{Vector{Float64},Vector{Float64},Int}[], next_iteration, nothing,
         time(), :budget)
 
     # injected history: reuse known evaluations, and record them so that a later
@@ -375,10 +376,12 @@ instead of rounding physical coordinates keeps a narrow range such as `[1e-12, 2
 from collapsing while still deduplicating discrete choices.
 """
 function _search_key(space::ParameterSpace, u::Vector{Float64})
+    # the decoded physical value, exactly: two unit-cube points that decode to the same
+    # Float64 are the same point (an interval as narrow as [1.0, nextfloat(1.0)] has only
+    # two of them), while a narrow range keeps its distinct values
     parts = Vector{Float64}(undef, length(space.free_indices))
     for (k, i) in enumerate(space.free_indices)
-        p = space.parameters[i]
-        parts[k] = p isa FreeParameter ? round(u[k]; digits=9) : from_unit(p, u[k])
+        parts[k] = from_unit(space.parameters[i], u[k])
     end
     return Tuple(parts)
 end
@@ -458,13 +461,13 @@ batch member being added to the surrogate with a virtual value (constant liar) a
 `batch_min_distance` away from the other batch members.
 """
 function _propose_batch!(opt::BayesOptimizer, n::Int)
-    us = Vector{Vector{Float64}}()
+    proposals = Tuple{Vector{Float64},Int}[]
     base = length(opt.observations) + length(opt.pending)
     # the constraint surrogates only see real evaluations, which do not change inside a
     # batch, so fit them once instead of once per proposal
     constraint_models = _constraint_surrogates(opt)
     seen = Set(_search_key(opt.space, o.u) for o in opt.observations)
-    for (u, _) in opt.pending                 # cross-batch duplicates are possible when
+    for (u, _, _) in opt.pending              # cross-batch duplicates are possible when
         push!(seen, _search_key(opt.space, u)) # ask! is called more than once per batch
     end
     for k in 1:n
@@ -472,34 +475,41 @@ function _propose_batch!(opt::BayesOptimizer, n::Int)
         if _phase_index(opt, position) == 0
             u = _design_point_unique!(opt, seen)
             u === nothing && break
-            push!(us, u)
+            push!(proposals, (u, 0))          # initial design
             push!(seen, _search_key(opt.space, u))
             continue
         end
         X, y = _training_data(opt)
+        phase = _phase_index(opt, position)
         if length(y) < 2                      # a surrogate needs at least two points
             u = _unique_random_point!(opt, seen)
             u === nothing && break
-            push!(us, u)
+            push!(proposals, (u, phase))
             push!(seen, _search_key(opt.space, u))
             continue
         end
-        acquisition = opt.strategy.phases[_phase_index(opt, position)].acquisition
+        us = [p[1] for p in proposals]
+        acquisition = opt.strategy.phases[phase].acquisition
         Xfit = vcat(X, us)
         yfit = vcat(y, fill(minimum(y), length(us)))      # constant liar
         u = _propose_one!(opt, acquisition, Xfit, yfit, us, constraint_models, seen)
         u === nothing && break                # search space exhausted
-        push!(us, u)
+        push!(proposals, (u, phase))
         push!(seen, _search_key(opt.space, u))   # no repeats inside this batch
     end
-    return us
+    return proposals
 end
 
 function _ask!(opt::BayesOptimizer, n::Int)
-    us = _propose_batch!(opt, n)
-    isempty(us) && return Vector{Vector{Float64}}[]
-    thetas = [from_unit(opt.space, u) for u in us]
-    append!(opt.pending, [(u, θ) for (u, θ) in zip(us, thetas)])
+    proposals = _propose_batch!(opt, n)
+    isempty(proposals) && return Vector{Vector{Float64}}[]
+    thetas = Vector{Vector{Float64}}(undef, length(proposals))
+    for (i, (u, phase)) in enumerate(proposals)
+        θ = from_unit(opt.space, u)
+        thetas[i] = θ
+        # store copies: the caller may keep or modify the vectors it receives
+        push!(opt.pending, (copy(u), copy(θ), phase))
+    end
     return thetas
 end
 
@@ -563,15 +573,22 @@ Commit and apply any observations that were evaluated but could not be written i
 previous call (a checkpoint write failure keeps them staged together with their
 proposals). No evaluator call is repeated.
 """
-function _flush_uncommitted!(opt::BayesOptimizer)
-    isempty(opt.uncommitted) && return nothing
-    staged = copy(opt.uncommitted)
+function _flush_uncommitted!(opt::BayesOptimizer, on_wave::Union{Nothing,Function}=nothing)
+    staged = opt.uncommitted
+    staged === nothing && return nothing
+    prepared = staged.prepared
     _commit_checkpoint!(opt, [_checkpoint_row(o.iteration, o.phase, o.theta, o.value,
-        string(o.status), elapsed, o.constraints) for (o, _, _, elapsed) in staged])
-    for (observation, matched, existing, _) in staged
+        string(o.status), elapsed, o.constraints) for (o, _, _, elapsed) in prepared])
+    for (observation, matched, existing, _) in prepared
         _apply_observation!(opt, observation, matched, existing)
     end
-    empty!(opt.uncommitted)
+    opt.uncommitted = nothing
+    # notifications run after the commit, exactly as for a freshly evaluated wave
+    for (observation, _, _, _) in prepared
+        opt.strategy.on_evaluate === nothing ||
+            opt.strategy.on_evaluate(opt, observation)
+    end
+    on_wave === nothing || on_wave(opt, staged.wave, staged.pts, staged.values)
     return nothing
 end
 
@@ -594,6 +611,7 @@ function _prepare_observation(opt::BayesOptimizer, θ::AbstractVector{<:Real},
     end
     matched = index === nothing ? nothing : opt.pending[index]
     u = matched === nothing ? uθ : matched[1]
+    phase = matched === nothing ? current_phase(opt) : matched[3]
     key = _search_key(opt.space, u)
     existing = findfirst(o -> _search_key(opt.space, o.u) == key, opt.observations)
     iteration = if existing === nothing
@@ -605,7 +623,7 @@ function _prepare_observation(opt::BayesOptimizer, θ::AbstractVector{<:Real},
     else
         opt.observations[existing].iteration
     end
-    observation = Observation(iteration, current_phase(opt), copy(u), float.(θ),
+    observation = Observation(iteration, phase, copy(u), float.(θ),
         result.value, result.status,
         opt.strategy.keep_outputs ? result.output : nothing, result.constraints)
     return observation, matched, existing, time() - opt.started_at
@@ -726,7 +744,7 @@ never be evaluated and a later retry still has the full budget.
 function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function,
     on_wave::Union{Nothing,Function}=nothing)
     batch > 0 || throw(ArgumentError("run_batched!: batch must be positive"))
-    _flush_uncommitted!(opt)
+    _flush_uncommitted!(opt, on_wave)
     opt.started_at = time()
     opt.stop_reason = :budget
     total = total_budget(opt.strategy)
@@ -752,13 +770,9 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
         end
         # stage the wave, commit the checkpoint once, then apply; a write failure keeps
         # the staged results and their proposals so the retry does not re-evaluate
-        opt.uncommitted = prepared
-        _flush_uncommitted!(opt)
+        opt.uncommitted = (prepared = prepared, wave = wave, pts = pts, values = values)
+        _flush_uncommitted!(opt, on_wave)
         recorded = [p[1] for p in prepared]
-        for observation in recorded
-            opt.strategy.on_evaluate === nothing ||
-                opt.strategy.on_evaluate(opt, observation)
-        end
         on_wave === nothing || on_wave(opt, wave, pts, values)
         if opt.strategy.max_time !== nothing && time() - opt.started_at >= opt.strategy.max_time
             opt.stop_reason = :time

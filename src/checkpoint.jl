@@ -20,13 +20,22 @@ struct Checkpoint
     value::Vector{Float64}
     status::Vector{String}
     constraints::Vector{Vector{Float64}}
+    obs_id::Vector{Int}          # stable record id (third-generation files only)
+    has_ids::Bool                # false for files written before the id column
 end
 
-"Column layout of a checkpoint header: (first parameter index, has a constraints column)."
+"""
+    _layout(header) -> (has_constraints, has_ids, last_parameter_column)
+
+Recognise the three checkpoint generations: parameters/status/elapsed only, with a
+`constraints` column, and with a trailing `obs_id` column (the stable record id).
+"""
 function _layout(header::Vector{<:AbstractString})
     length(header) >= 6 || throw(ArgumentError("BayesFit: malformed checkpoint header"))
-    has_constraints = strip(header[end]) == "constraints"
-    return (has_constraints, has_constraints ? length(header) - 4 : length(header) - 3)
+    has_ids = strip(header[end]) == "obs_id"
+    has_constraints = strip(header[end - (has_ids ? 1 : 0)]) == "constraints"
+    extras = (has_ids ? 1 : 0) + (has_constraints ? 1 : 0)
+    return (has_constraints, has_ids, length(header) - 3 - extras)
 end
 
 Base.length(c::Checkpoint) = length(c.value)
@@ -39,7 +48,7 @@ function checkpoint_names(path::AbstractString)
     lines = readlines(path)
     isempty(lines) && throw(ArgumentError("BayesFit: checkpoint file $path is empty"))
     header = split(lines[1], ',')
-    _, last_param = _layout(header)
+    _, _, last_param = _layout(header)
     return String.(strip.(header[3:last_param]))
 end
 
@@ -53,7 +62,7 @@ function read_checkpoint(path::AbstractString)
     lines = readlines(path)
     isempty(lines) && throw(ArgumentError("BayesFit: checkpoint file $path is empty"))
     header = split(lines[1], ',')
-    has_constraints, last_param = _layout(header)
+    has_constraints, has_ids, last_param = _layout(header)
     names = String.(strip.(header[3:last_param]))
 
     iteration = Int[]
@@ -62,29 +71,37 @@ function read_checkpoint(path::AbstractString)
     value = Float64[]
     status = String[]
     constraints = Vector{Float64}[]
+    ids = Int[]
     n = length(header)
+    n_c = has_constraints ? 1 : 0
+    n_i = has_ids ? 1 : 0
+    value_col = n - (2 + n_c + n_i)               # 2 = status, elapsed
+    status_col = value_col + 1
+    constraints_col = has_constraints ? value_col + 3 : 0
     for line in lines[2:end]
         isempty(strip(line)) && continue
         parts = split(line, ',')
         length(parts) == n ||
             throw(ArgumentError("BayesFit: malformed checkpoint row in $path: $(strip(line))"))
         θ = tryparse.(Float64, strip.(parts[3:last_param]))
-        v = tryparse(Float64, strip(parts[n - (has_constraints ? 3 : 2)]))
+        v = tryparse(Float64, strip(parts[value_col]))
         (any(isnothing, θ) || v === nothing) && continue
         push!(iteration, something(tryparse(Int, strip(parts[1])), 0))
         push!(phase, something(tryparse(Int, strip(parts[2])), 0))
         push!(theta, Vector{Float64}(θ))
         push!(value, v)
-        push!(status, String(strip(parts[n - (has_constraints ? 2 : 1)])))
+        push!(status, String(strip(parts[status_col])))
         violations = Float64[]
         if has_constraints
-            raw = strip(parts[n])
+            raw = strip(parts[constraints_col])
             isempty(raw) || append!(violations,
                 something.(tryparse.(Float64, strip.(split(raw, ';'))), NaN))
         end
         push!(constraints, violations)
+        push!(ids, has_ids ? something(tryparse(Int, strip(parts[n])), iteration[end]) :
+                            iteration[end])
     end
-    return Checkpoint(names, iteration, phase, theta, value, status, constraints)
+    return Checkpoint(names, iteration, phase, theta, value, status, constraints, ids, has_ids)
 end
 
 """
@@ -117,12 +134,13 @@ function resume(path::AbstractString; names::Union{Nothing,Vector{Symbol}}=nothi
             "BayesFit: checkpoint columns $(checkpoint.names) do not match the search space $(expected)"))
     end
     # a point may have several rows (a repeated delivery, a correction, or an earlier
-    # success that was later marked invalid). The iteration number identifies the
-    # observation and is reused by corrections, so keep only the latest row per iteration,
-    # then filter by status: a stale success cannot be resurrected by a resume.
-    latest = Dict{Int,Int}()
+    # success that was later marked invalid). New files carry a stable record id and are
+    # grouped by it; old files have no id (an iteration number may have been reused by a
+    # later session), so they are grouped by the exact physical point.
+    latest = Dict{Any,Int}()
     for i in eachindex(checkpoint.value)
-        latest[checkpoint.iteration[i]] = i
+        key = checkpoint.has_ids ? checkpoint.obs_id[i] : Tuple(checkpoint.theta[i])
+        latest[key] = i
     end
     rows = Tuple[]
     for i in sort(collect(values(latest)))
@@ -146,15 +164,26 @@ function _migrate_checkpoint!(path::AbstractString)
     lines = readlines(path)
     isempty(lines) && return nothing
     header = split(lines[1], ',')
-    _layout(header)[1] && return nothing
-    body = [line for line in lines[2:end] if !isempty(strip(line))]
+    has_constraints, has_ids, _ = _layout(header)
+    (has_constraints && has_ids) && return nothing      # already current
+    add_constraints = !has_constraints
+    add_id = !has_ids
+    body = [strip(line) for line in lines[2:end] if !isempty(strip(line))]
+
     # write a sibling file and rename it over the original: an interrupted migration
     # leaves the checkpoint untouched
     tmp = tempname(dirname(abspath(path)); cleanup=false)
     open(tmp, "w") do io
-        println(io, join(vcat(String.(header), "constraints"), ","))
+        extra = String[]
+        add_constraints && push!(extra, "constraints")
+        add_id && push!(extra, "obs_id")
+        println(io, join(vcat(String.(header), extra), ","))
         for line in body
-            println(io, line, ",")
+            fields = String[""] # placeholder, replaced below
+            empty!(fields)
+            add_constraints && push!(fields, "")
+            add_id && push!(fields, String(strip(split(line, ',')[1])))
+            println(io, line, ",", join(fields, ","))
         end
     end
     # Base.Filesystem.rename is the OS rename: it replaces the target atomically on POSIX.
@@ -173,19 +202,19 @@ end
 # ── internal writer ────────────────────────────────────────────────────────
 _checkpoint_header(space::ParameterSpace) =
     join(vcat("iteration", "phase", string.(parameter_names(space)), "value", "status",
-        "elapsed", "constraints"), ",")
+        "elapsed", "constraints", "obs_id"), ",")
 
 "Format one checkpoint row (no trailing newline). Numbers round-trip a Float64."
 function _checkpoint_row(iteration::Integer, phase::Integer, θ::AbstractVector,
     value::Real, status::AbstractString, elapsed::Real,
-    constraints::AbstractVector{<:Real})
+    constraints::AbstractVector{<:Real}, obs_id::Integer=iteration)
     io = IOBuffer()
     print(io, iteration, ",", phase, ",")
     for v in θ
         @printf(io, "%.17g,", v)
     end
     @printf(io, "%.17g,%s,%.3f,", value, status, elapsed)
-    print(io, join((@sprintf("%.17g", c) for c in constraints), ";"))
+    print(io, join((@sprintf("%.17g", c) for c in constraints), ";"), ",", obs_id)
     return String(take!(io))
 end
 
