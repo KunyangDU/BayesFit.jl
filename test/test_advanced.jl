@@ -127,8 +127,8 @@
         @test minimum(grid.mean) < 1.0
 
         gpath = joinpath(dir, "grid.jld2")
-        save_object(gpath, grid)
-        @test load_object(gpath).mean == grid.mean
+        JLD2.save_object(gpath, grid)
+        @test JLD2.load_object(gpath).mean == grid.mean
 
         @test_throws ArgumentError posterior_grid(opt; dims=(1, 1))
         @test_throws ArgumentError posterior_grid(opt; dims=(1, 3))

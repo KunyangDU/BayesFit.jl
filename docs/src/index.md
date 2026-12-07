@@ -129,8 +129,6 @@ resume
 ```@docs
 posterior_grid
 posterior_to_matrix
-save_object
-load_object
 save_result
 load_result
 ```

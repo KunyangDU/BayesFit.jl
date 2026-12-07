@@ -89,7 +89,7 @@ export
     # checkpoints
     Checkpoint, checkpoint_names, read_checkpoint, resume,
     # persistence and diagnostics
-    save_object, load_object, save_result, load_result, posterior_grid, posterior_to_matrix,
+    save_result, load_result, posterior_grid, posterior_to_matrix,
     # convenience
     optimize, fit
 

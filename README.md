@@ -186,7 +186,7 @@ back to random search.
 | `BayesOptimizer`, `ask!`, `tell!`, `run!` | the optimizer object |
 | `OptimizationResult`, `best_parameters`, `best_value`, `history_table`, `write_history` | results |
 | `Checkpoint`, `read_checkpoint`, `resume`, `checkpoint_names` | checkpoint files and resuming |
-| `posterior_grid`, `save_object`, `load_object`, `save_result`, `load_result` | posterior slices and JLD2 persistence |
+| `posterior_grid`, `save_result`, `load_result` | posterior slices and result persistence (plain objects: `JLD2.save_object`) |
 | `optimize`, `fit` | one-shot entry points |
 
 ## Design notes

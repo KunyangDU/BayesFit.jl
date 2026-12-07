@@ -63,7 +63,7 @@
 | `optimizer.jl` | `Observation`、`BayesOptimizer`、`ask!/tell!/run!/run_batched!`、`optimize`、`fit` | 加调度逻辑 |
 | `results.jl` | `OptimizationResult`、访问器、CSV 输出、`residuals` | 加报告 |
 | `checkpoint.jl` | `Checkpoint`、`read_checkpoint`、`resume` | 改文件格式 |
-| `io.jl` | `posterior_grid`、`save_object/load_object`、`save_result/load_result`（JLD2） | 改持久化格式 |
+| `io.jl` | `posterior_grid`、`save_result/load_result`（JLD2；存对象直接用 `JLD2.save_object`） | 改持久化格式 |
 
 依赖方向：`parameters → utils → surrogates/acquisitions/responses/losses/constraints →
 objectives → strategy → optimizer → results/checkpoint/io`。**物理代码永远不进这里。**
@@ -234,7 +234,7 @@ write_residuals("r.csv", rows)          # 需要 strategy.keep_outputs=true，�
 
 # 后验地形（2D 切片）+ JLD2
 grid = posterior_grid(opt; dims=(1,2), n=50)     # (names, axis1, axis2, mean, std, fmin, best_u)
-save_object("runs/posterior.jld2", grid)
+JLD2.save_object("runs/posterior.jld2", grid)      # 存对象直接用 JLD2
 save_result(res, "runs/result.jld2")            # 整个结果（含 observations）
 load_result("runs/result.jld2")
 

@@ -1,5 +1,6 @@
 using Test
 using BayesFit
+using JLD2
 
 @testset "BayesFit" begin
     include("test_parameters.jl")

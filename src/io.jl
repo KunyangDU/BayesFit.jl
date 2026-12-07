@@ -3,23 +3,6 @@
 # ────────────────────────────────────────────────────────────────────────────
 
 """
-    save_object(path, object) -> path
-
-Serialise `object` to a JLD2 file under the key `"object"`.
-"""
-function save_object(path::AbstractString, object)
-    JLD2.save(path, Dict("object" => object))
-    return path
-end
-
-"""
-    load_object(path) -> object
-
-Read back an object written by [`save_object`](@ref).
-"""
-load_object(path::AbstractString) = JLD2.load(path)["object"]
-
-"""
     save_result(result::OptimizationResult, path) -> path
 
 Store a complete result (space, observations, best point, counters) in a JLD2 file, so a
@@ -35,7 +18,8 @@ function save_result(result::OptimizationResult, path::AbstractString)
         n_rejected = result.n_rejected,
         elapsed = result.elapsed,
         stop_reason = result.stop_reason)
-    return save_object(path, payload)
+    JLD2.save_object(path, payload)
+    return path
 end
 
 """
@@ -44,7 +28,7 @@ end
 Read back a result written by [`save_result`](@ref).
 """
 function load_result(path::AbstractString)
-    p = load_object(path)
+    p = JLD2.load_object(path)
     return OptimizationResult(p.space, p.observations, p.best, p.n_evaluations,
         p.n_failed, p.n_invalid, p.n_rejected, p.elapsed, p.stop_reason)
 end
@@ -61,11 +45,12 @@ Evaluate the surrogate posterior on a 2-D slice of the search space.
   * `n` is the number of grid points per axis.
 
 Returns a named tuple `(names, dims, axis1, axis2, fixed, mean, std, fmin, best_u)`
-suitable for plotting and for [`save_object`](@ref):
+suitable for plotting and for `JLD2.save_object`:
 
 ```julia
+using JLD2
 grid = posterior_grid(opt; dims = (1, 2), n = 60)
-save_object("runs/posterior.jld2", grid)
+JLD2.save_object("runs/posterior.jld2", grid)
 ```
 """
 function posterior_grid(opt::BayesOptimizer; dims::NTuple{2,Int}=(1, 2),
