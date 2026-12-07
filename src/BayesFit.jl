@@ -37,6 +37,9 @@ module BayesFit
 using LinearAlgebra
 using Printf
 using JLD2
+using Distributions: Normal, cdf, pdf
+using Optim
+import QuasiMonteCarlo
 using Random
 using Statistics
 

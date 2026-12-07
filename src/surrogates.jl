@@ -90,46 +90,36 @@ function _gp_loglikelihood(h::Vector{Float64}, X::Vector{Vector{Float64}},
     # classical degeneracy where ℓ → ∞ together with σf → ∞ drives the likelihood down
     ℓ = exp.(h[1:d])
     ν = exp(h[d + 1])
-    all(l -> 1.0e-2 <= l <= 20.0, ℓ) || return Inf
-    (1.0e-8 <= ν <= 1.0e-1) || return Inf
+    const_penalty = 1.0e12
+    all(l -> 1.0e-2 <= l <= 20.0, ℓ) || return const_penalty
+    (1.0e-8 <= ν <= 1.0e-1) || return const_penalty
     n = length(y)
     R = matern52_matrix(X, ℓ)
     @inbounds for i in 1:n
         R[i, i] += ν * ν + 1.0e-10
     end
     F = cholesky(Symmetric(R); check=false)
-    issuccess(F) || return Inf
+    issuccess(F) || return const_penalty
     L = F.L
     α = L' \ (L \ y)
     ŝ² = dot(y, α) / n
-    ŝ² > 1.0e-14 || return Inf
+    ŝ² > 1.0e-14 || return const_penalty
     return 0.5 * n * log(ŝ²) + sum(log.(diag(L)))
 end
 
-function _pattern_search(f, x0::Vector{Float64}; step::Float64=0.4,
-    tolerance::Float64=1.0e-3, max_iterations::Int=400)
-    x = copy(x0)
-    fx = f(x)
-    st = step
-    it = 0
-    while it < max_iterations && st > tolerance
-        improved = false
-        for i in eachindex(x)
-            for s in (st, -st)
-                xnew = copy(x)
-                xnew[i] += s
-                fnew = f(xnew)
-                if fnew < fx
-                    x, fx = xnew, fnew
-                    improved = true
-                    break
-                end
-            end
-        end
-        improved || (st *= 0.5)
-        it += 1
-    end
-    return x, fx
+"""
+    _minimize(f, x0; max_iterations = 400, tolerance = 1e-3) -> (x, f(x))
+
+Derivative-free minimization delegated to `Optim.NelderMead`. The objective must return
+finite values; callers use a large penalty instead of `Inf` so that the simplex can
+compare points.
+"""
+function _minimize(f, x0::Vector{Float64}; max_iterations::Int=400, tolerance::Float64=1e-3)
+    options = Optim.Options(iterations=max_iterations, f_abstol=tolerance,
+        f_reltol=tolerance, x_abstol=tolerance, show_trace=false, store_trace=false,
+        show_warnings=false)
+    result = Optim.optimize(f, x0, Optim.NelderMead(), options)
+    return Optim.minimizer(result), Optim.minimum(result)
 end
 
 """
@@ -152,7 +142,7 @@ function fit_surrogate(::Type{GaussianProcessModel}, X::Vector{Vector{Float64}},
         h0 = r == 0 ? vcat(fill(log(0.3), d), log(1.0e-3)) :
              vcat(fill(log(exp(randn(rng) * 0.9) * 0.4), d),
             log(exp(randn(rng) * 1.5) * 1.0e-3))
-        h, v = _pattern_search(h -> _gp_loglikelihood(h, X, ys, d), h0)
+        h, v = _minimize(h -> _gp_loglikelihood(h, X, ys, d), h0)
         if v < best_v
             best_v = v
             best_h = h

@@ -2,17 +2,11 @@
 # Numerical helpers (normal distribution, interpolation, sampling)
 # ────────────────────────────────────────────────────────────────────────────
 
-"Standard normal CDF, Abramowitz–Stegun 7.1.26 (|error| < 1.5e-7)."
-function normal_cdf(z::Float64)
-    x = abs(z) / sqrt(2.0)
-    t = 1.0 / (1.0 + 0.3275911 * x)
-    a1, a2, a3, a4, a5 = 0.254829592, -0.284496736, 1.421413741, -1.453152027, 1.061405429
-    erf_abs = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * exp(-x * x)
-    return 0.5 * (1.0 + (z >= 0 ? erf_abs : -erf_abs))
-end
+"Standard normal CDF (delegated to `Distributions`)."
+normal_cdf(z::Float64) = cdf(Normal(), z)
 
-"Standard normal PDF."
-normal_pdf(z::Float64) = exp(-0.5 * z * z) / sqrt(2π)
+"Standard normal PDF (delegated to `Distributions`)."
+normal_pdf(z::Float64) = pdf(Normal(), z)
 
 """
     linear_interp(x, y, xq) -> Vector{Float64}
@@ -39,17 +33,12 @@ end
 """
     latin_hypercube(rng, d, n) -> Vector{Vector{Float64}}
 
-Latin-hypercube design in the unit cube.
+Latin-hypercube design in the unit cube (delegated to `QuasiMonteCarlo`).
 """
 function latin_hypercube(rng::AbstractRNG, d::Int, n::Int)
-    U = Matrix{Float64}(undef, n, d)
-    for k in 1:d
-        perm = randperm(rng, n)
-        for i in 1:n
-            U[i, k] = (perm[i] - 1 + rand(rng)) / n
-        end
-    end
-    return [U[i, :] for i in 1:n]
+    matrix = QuasiMonteCarlo.sample(n, d, QuasiMonteCarlo.LatinHypercubeSample(rng))
+    # QuasiMonteCarlo returns a d × n matrix; return n points of length d
+    return [collect(matrix[:, j]) for j in 1:n]
 end
 
 """

@@ -52,8 +52,8 @@
 | --- | --- | --- |
 | `BayesFit.jl` | 模块入口、`include`、`export` | 加新文件/导出 |
 | `parameters.jl` | `FreeParameter` / `FixedParameter` / `IntegerParameter` / `CategoricalParameter` / `DerivedParameter`、`ParameterSpace`、`to_unit/from_unit` | 加新的参数形态（如 one-hot 类别） |
-| `utils.jl` | 正态分布、线性插值、LHS、候选池 | 加采样策略 |
-| `surrogates.jl` | `GaussianProcessModel`（自研 Matérn-5/2）、`KrigingModel`（Surrogates 封装）、`fit_surrogate`、`predict` | 加代理模型 |
+| `utils.jl` | 正态分布与 LHS（委托 `Distributions` / `QuasiMonteCarlo`）、线性插值、候选池 | 加采样策略 |
+| `surrogates.jl` | `GaussianProcessModel`（自研 Matérn-5/2，超参用 `Optim.NelderMead` 拟合）、`KrigingModel`（Surrogates 封装）、`fit_surrogate`、`predict` | 加代理模型 |
 | `acquisitions.jl` | `PoolContext`、EI / EI-plus / UCB / PI、`score` | 加采集函数 |
 | `responses.jl` | `CurveResponse` / `ScalarResponse`、`predictions` | 加数据类型（如二维 map） |
 | `losses.jl` | `QuadraticLoss`、`loss`、`residuals` | 加损失（χ²、Huber…） |
@@ -66,6 +66,21 @@
 
 依赖方向：`parameters → utils → surrogates/acquisitions/responses/losses/constraints →
 objectives → optimizer → results/checkpoint/io`。**物理代码永远不进这里。**
+
+**什么委托、什么自研**（改代码前先看这张表，别重复实现已有的东西）：
+
+| 能力 | 实现 | 理由 |
+| --- | --- | --- |
+| 正态分布 CDF/PDF | `Distributions` | 无理由自研 |
+| Latin-hypercube 设计 | `QuasiMonteCarlo` | 同上（已是 Surrogates 的依赖） |
+| 无约束最小化（GP 超参 MLE、采集函数精修） | `Optim.NelderMead` | 同上 |
+| 结果与后验持久化 | `JLD2` | 标准格式，用户已指定 |
+| 代理模型 | 默认 `Surrogates.Kriging`；另保留自研 Matérn-5/2 GP | 两种先验族；自研 GP 同时是独立测试引擎 |
+| EI / EI-plus / UCB / PI | 自研（`score`） | 需要 `PoolContext` 与 plus 的探索语义，Surrogates 的采集函数绑定其自身 API |
+| 批量选点（constant liar） | 自研 | 要叠可行性过滤、`batch_min_distance`、可插拔采集函数 |
+| 检查点 CSV / resume | 自研 | 要人可读、跨版本续跑；`CSV.jl` 不在依赖树 |
+| 线性插值 | 自研 | 依赖树里没有 `Interpolations`/`DataInterpolations`，且需要"范围外返回 NaN" |
+| 候选池、去重 | 自研 | 各 10 行，语义（局部抖动、批内间距）与通用采样器不同 |
 
 ---
 

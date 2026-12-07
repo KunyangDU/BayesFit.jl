@@ -323,16 +323,21 @@ function _propose_one!(opt::BayesOptimizer, acquisition::AbstractAcquisition,
     best_u = feasible_pool[order[1]]
     opt.strategy.local_refine || return best_u
 
-    # local refinement of the acquisition around the best pool candidates
+    # local refinement of the acquisition around the best pool candidates: maximize it
+    # by minimizing the negative, with a finite penalty where _acquisition_at refuses
+    # to propose a point (-Inf)
     best_value = scores[order[1]]
     n_starts = min(opt.strategy.local_starts, length(order))
     for k in 1:n_starts
         u0 = feasible_pool[order[k]]
-        u, v = _pattern_search(x -> _acquisition_at(opt, surrogate, acquisition, x,
-                evaluated, proposed, fmin, sigma_ref, dmin_ref, constraint_models),
-            copy(u0); step=0.08, tolerance=1e-3, max_iterations=80)
-        if v > best_value && all(isfinite, u)
-            best_value = v
+        neg = x -> begin
+            v = _acquisition_at(opt, surrogate, acquisition, x, evaluated, proposed,
+                fmin, sigma_ref, dmin_ref, constraint_models)
+            return isfinite(v) ? -v : 1.0e12
+        end
+        u, v = _minimize(neg, copy(u0); tolerance=1.0e-4, max_iterations=200)
+        if -v > best_value && all(isfinite, u)
+            best_value = -v
             best_u = clamp.(u, 0.0, 1.0)
         end
     end

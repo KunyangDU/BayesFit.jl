@@ -43,6 +43,9 @@ best_parameters(res), best_value(res)
 - 噪声：`repeats` 重复平均
 - 持久化：`save_result`/`load_result`、`posterior_grid`（2D 后验切片）、JLD2
 
+依赖只有 `Surrogates / Distributions / QuasiMonteCarlo / Optim / JLD2` + 标准库；
+自研部分仅限于 EPL 语义（采集函数、批量选点、检查点、损失装配），不要往里加新轮子。
+
 ## 推荐项目结构（详见 guide §5）
 
 ```
