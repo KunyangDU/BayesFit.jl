@@ -117,11 +117,12 @@ function resume(path::AbstractString; names::Union{Nothing,Vector{Symbol}}=nothi
             "BayesFit: checkpoint columns $(checkpoint.names) do not match the search space $(expected)"))
     end
     # a point may have several rows (a repeated delivery, a correction, or an earlier
-    # success that was later marked invalid): keep only the latest row per point, then
-    # filter by status, so a stale success cannot be resurrected by a resume
-    latest = Dict{Tuple,Int}()
+    # success that was later marked invalid). The iteration number identifies the
+    # observation and is reused by corrections, so keep only the latest row per iteration,
+    # then filter by status: a stale success cannot be resurrected by a resume.
+    latest = Dict{Int,Int}()
     for i in eachindex(checkpoint.value)
-        latest[Tuple(checkpoint.theta[i])] = i
+        latest[checkpoint.iteration[i]] = i
     end
     rows = Tuple[]
     for i in sort(collect(values(latest)))
@@ -174,16 +175,49 @@ _checkpoint_header(space::ParameterSpace) =
     join(vcat("iteration", "phase", string.(parameter_names(space)), "value", "status",
         "elapsed", "constraints"), ",")
 
-function _write_checkpoint_line!(path::AbstractString, iteration::Int, phase::Int,
-    θ::Vector{Float64}, value::Float64, status::AbstractString, elapsed::Float64,
-    constraints::AbstractVector{<:Real}=Float64[])
-    open(path, "a") do io
-        print(io, iteration, ",", phase, ",")
-        for v in θ
-            @printf(io, "%.17g,", v)          # round-trips a Float64 exactly
-        end
-        @printf(io, "%.17g,%s,%.3f,", value, status, elapsed)
-        println(io, join((@sprintf("%.17g", c) for c in constraints), ";"))
+"Format one checkpoint row (no trailing newline). Numbers round-trip a Float64."
+function _checkpoint_row(iteration::Integer, phase::Integer, θ::AbstractVector,
+    value::Real, status::AbstractString, elapsed::Real,
+    constraints::AbstractVector{<:Real})
+    io = IOBuffer()
+    print(io, iteration, ",", phase, ",")
+    for v in θ
+        @printf(io, "%.17g,", v)
+    end
+    @printf(io, "%.17g,%s,%.3f,", value, status, elapsed)
+    print(io, join((@sprintf("%.17g", c) for c in constraints), ";"))
+    return String(take!(io))
+end
+
+"""
+    _commit_checkpoint!(opt, rows)
+
+Write `rows` to the optimizer's checkpoint as one atomic replacement: the whole file
+(header, existing rows, new rows) goes to a sibling temporary file which is then renamed
+over the checkpoint. A failed write leaves the previous file untouched, and a crash during
+the rename leaves either the old or the new file, never a half-written one.
+"""
+function _commit_checkpoint!(opt::BayesOptimizer, rows::Vector{String})
+    path = opt.strategy.checkpoint
+    path === nothing && return nothing
+    lines = isfile(path) ? readlines(path) : String[]
+    header = isempty(lines) ? _checkpoint_header(opt.space) : lines[1]
+    io = IOBuffer()
+    println(io, header)
+    for line in lines[2:end]
+        println(io, line)
+    end
+    for row in rows
+        println(io, row)
+    end
+    tmp = tempname(dirname(abspath(path)); cleanup=false)
+    write(tmp, take!(io))
+    try
+        Base.Filesystem.rename(tmp, path)
+    catch err
+        rm(tmp; force=true)
+        throw(ErrorException("BayesFit: could not commit the checkpoint $path ($err); " *
+                             "the previous file is unchanged"))
     end
     return nothing
 end

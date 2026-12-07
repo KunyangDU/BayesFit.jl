@@ -45,7 +45,13 @@ mutable struct BayesOptimizer{S<:AbstractSurrogateModel}
     nrejected::Int
     design_pool::Vector{Vector{Float64}}
     design_attempts::Int
-    pending::Vector{Vector{Float64}}      # proposed but not yet evaluated (unit cube)
+    # proposed but not yet evaluated: the unit-cube point the surrogate used and the
+    # physical parameters that were handed to the caller
+    pending::Vector{Tuple{Vector{Float64},Vector{Float64}}}
+    next_iteration::Int
+    # results that are evaluated but not yet committed to the checkpoint: a failed write
+    # keeps them (and their proposals) so a retry does not re-run the evaluator
+    uncommitted::Vector{Tuple{Observation,Any,Any,Float64}}
     started_at::Float64
     stop_reason::Symbol
 end
@@ -72,37 +78,40 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
     end
 
     path = strategy.checkpoint
-    if path !== nothing
-        if !isfile(path)
-            open(path, "w") do io
-                println(io, _checkpoint_header(space))
-            end
-        else
-            # refuse to touch a checkpoint that belongs to a different parameter space:
-            # appending would silently reorder the columns
-            existing = checkpoint_names(path)
-            expected = String.(string.(parameter_names(space)))
-            existing == expected || throw(ArgumentError(
-                "BayesFit: checkpoint $path has columns $existing but the search space " *
-                "has $expected; use a different file for this optimization"))
-            _migrate_checkpoint!(path)      # old files get the constraints column
-        end
+    next_iteration = 1
+    if path !== nothing && isfile(path)
+        # refuse to touch a checkpoint that belongs to a different parameter space:
+        # writing would silently reorder the columns
+        existing = checkpoint_names(path)
+        expected = String.(string.(parameter_names(space)))
+        existing == expected || throw(ArgumentError(
+            "BayesFit: checkpoint $path has columns $existing but the search space " *
+            "has $expected; use a different file for this optimization"))
+        _migrate_checkpoint!(path)      # old files get the constraints column
+        cp = read_checkpoint(path)
+        isempty(cp.iteration) || (next_iteration = maximum(cp.iteration) + 1)
     end
 
     opt = BayesOptimizer{S}(space, objective, strategy, rng, Observation[],
-        0, Vector{Vector{Float64}}(), 0, Vector{Vector{Float64}}(), time(), :budget)
+        0, Vector{Vector{Float64}}(), 0,
+        Tuple{Vector{Float64},Vector{Float64}}[], next_iteration, Tuple{Observation,Any,Any,Float64}[],
+        time(), :budget)
 
     # injected history: reuse known evaluations, and record them so that a later
     # resume from the same checkpoint file does not lose them
-    for key in order
-        θ, value, violations = history[key]
-        u = to_unit(space, θ)
-        observation = Observation(length(opt.observations) + 1, 0, u, θ, value, :ok,
-            nothing, violations)
-        push!(opt.observations, observation)
-        path === nothing && continue
-        _write_checkpoint_line!(path, observation.iteration, 0, observation.theta,
-            observation.value, "warm", 0.0, observation.constraints)
+    if !isempty(order)
+        observations = Observation[]
+        for key in order
+            θ, value, violations = history[key]
+            push!(observations, Observation(opt.next_iteration, 0, to_unit(space, θ), θ,
+                value, :ok, nothing, violations))
+            opt.next_iteration += 1
+        end
+        _commit_checkpoint!(opt, [_checkpoint_row(o.iteration, o.phase, o.theta, o.value,
+            "warm", 0.0, o.constraints) for o in observations])
+        append!(opt.observations, observations)
+    elseif path !== nothing
+        _commit_checkpoint!(opt, String[])       # create the file with its header
     end
     return opt
 end
@@ -455,7 +464,7 @@ function _propose_batch!(opt::BayesOptimizer, n::Int)
     # batch, so fit them once instead of once per proposal
     constraint_models = _constraint_surrogates(opt)
     seen = Set(_search_key(opt.space, o.u) for o in opt.observations)
-    for u in opt.pending                      # cross-batch duplicates are possible when
+    for (u, _) in opt.pending                 # cross-batch duplicates are possible when
         push!(seen, _search_key(opt.space, u)) # ask! is called more than once per batch
     end
     for k in 1:n
@@ -489,8 +498,9 @@ end
 function _ask!(opt::BayesOptimizer, n::Int)
     us = _propose_batch!(opt, n)
     isempty(us) && return Vector{Vector{Float64}}[]
-    append!(opt.pending, us)
-    return [from_unit(opt.space, u) for u in us]
+    thetas = [from_unit(opt.space, u) for u in us]
+    append!(opt.pending, [(u, θ) for (u, θ) in zip(us, thetas)])
+    return thetas
 end
 
 """
@@ -547,54 +557,91 @@ function _validate_result(opt::BayesOptimizer, result::EvaluationResult)
 end
 
 """
-    tell!(optimizer, θ, result::EvaluationResult)
+    _flush_uncommitted!(opt)
 
-Record the outcome of evaluating `θ`.
+Commit and apply any observations that were evaluated but could not be written in a
+previous call (a checkpoint write failure keeps them staged together with their
+proposals). No evaluator call is repeated.
 """
-function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::EvaluationResult)
-    # validate before matching or recording: an out-of-bounds, non-integer or wrongly
-    # fixed parameter vector must not enter the observations
+function _flush_uncommitted!(opt::BayesOptimizer)
+    isempty(opt.uncommitted) && return nothing
+    staged = copy(opt.uncommitted)
+    _commit_checkpoint!(opt, [_checkpoint_row(o.iteration, o.phase, o.theta, o.value,
+        string(o.status), elapsed, o.constraints) for (o, _, _, elapsed) in staged])
+    for (observation, matched, existing, _) in staged
+        _apply_observation!(opt, observation, matched, existing)
+    end
+    empty!(opt.uncommitted)
+    return nothing
+end
+
+"""
+    _prepare_observation(opt, θ, result) -> (observation, matched, existing, elapsed)
+
+Validate the parameters and the result, match the point against the pending proposals and
+the existing observations, and build the observation without changing any state. Matching
+first compares the physical parameters exactly (a verbatim round trip of an issued
+proposal), then falls back to the per-coordinate rule of `_matches_proposal`.
+"""
+function _prepare_observation(opt::BayesOptimizer, θ::AbstractVector{<:Real},
+    result::EvaluationResult)
     validate_theta(opt.space, θ)
     result = _validate_result(opt, result)
-    status = result.status
-    violations = result.constraints
     uθ = to_unit(opt.space, θ)
-    if isempty(opt.pending)
-        u = uθ
-    else
-        # an asynchronous worker may return a point that was never proposed (or return
-        # out of order): only consume a pending proposal when it really is that point
-        match = findfirst(p -> _matches_proposal(opt.space, p, θ), opt.pending)
-        if match === nothing
-            u = uθ
-        else
-            u = opt.pending[match]
-            deleteat!(opt.pending, match)
-        end
+    index = findfirst(p -> p[2] == θ, opt.pending)
+    if index === nothing
+        index = findfirst(p -> _matches_proposal(opt.space, p[1], θ), opt.pending)
     end
-    elapsed = time() - opt.started_at
-    observation = Observation(length(opt.observations) + 1, current_phase(opt), copy(u),
-        float.(θ), result.value, status,
-        opt.strategy.keep_outputs ? result.output : nothing, violations)
-    # a repeated delivery of the same point updates its record instead of adding a second
-    # training row (duplicate inputs would make the surrogate fit fail)
+    matched = index === nothing ? nothing : opt.pending[index]
+    u = matched === nothing ? uθ : matched[1]
     key = _search_key(opt.space, u)
     existing = findfirst(o -> _search_key(opt.space, o.u) == key, opt.observations)
+    iteration = if existing === nothing
+        # allocate now: a wave prepares several observations before any is applied, and
+        # they all need distinct ids (the checkpoint groups corrections by id)
+        id = opt.next_iteration
+        opt.next_iteration += 1
+        id
+    else
+        opt.observations[existing].iteration
+    end
+    observation = Observation(iteration, current_phase(opt), copy(u), float.(θ),
+        result.value, result.status,
+        opt.strategy.keep_outputs ? result.output : nothing, result.constraints)
+    return observation, matched, existing, time() - opt.started_at
+end
+
+"Apply a prepared observation: consume its proposal and update the record."
+function _apply_observation!(opt::BayesOptimizer, observation::Observation, matched, existing)
+    if matched !== nothing
+        i = findfirst(==(matched), opt.pending)
+        i === nothing || deleteat!(opt.pending, i)
+    end
     if existing === nothing
         push!(opt.observations, observation)
     else
-        previous = opt.observations[existing]
-        observation = Observation(previous.iteration, previous.phase, previous.u,
-            observation.theta, observation.value, observation.status,
-            observation.output, observation.constraints)
         opt.observations[existing] = observation
     end
+    return observation
+end
 
-    if opt.strategy.checkpoint !== nothing
-        _write_checkpoint_line!(opt.strategy.checkpoint, observation.iteration,
-            observation.phase, observation.theta, observation.value, string(observation.status),
-            elapsed, observation.constraints)
-    end
+"""
+    tell!(optimizer, θ, result::EvaluationResult)
+
+Record the outcome of evaluating `θ`. The parameters and the result are validated first,
+then the checkpoint is committed, and only then are the observations and the pending queue
+updated — a failed write leaves the optimizer exactly as it was.
+"""
+function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::EvaluationResult)
+    _flush_uncommitted!(opt)
+    observation, matched, existing, elapsed = _prepare_observation(opt, θ, result)
+    # commit to the checkpoint first: if the write fails nothing in memory or in the queue
+    # has changed, so the same evaluation can simply be told again
+    _commit_checkpoint!(opt, [_checkpoint_row(observation.iteration, observation.phase,
+        observation.theta, observation.value, string(observation.status), elapsed,
+        observation.constraints)])
+    _apply_observation!(opt, observation, matched, existing)
+
     if opt.strategy.verbose
         @printf("  [%3d] phase %d  value = %.6g  %s\n", observation.iteration,
             observation.phase, observation.value, observation.status)
@@ -679,6 +726,7 @@ never be evaluated and a later retry still has the full budget.
 function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function,
     on_wave::Union{Nothing,Function}=nothing)
     batch > 0 || throw(ArgumentError("run_batched!: batch must be positive"))
+    _flush_uncommitted!(opt)
     opt.started_at = time()
     opt.stop_reason = :budget
     total = total_budget(opt.strategy)
@@ -691,19 +739,22 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
             break
         end
         wave += 1
-        local values, results          # declared here: try blocks have their own scope
+        local values, prepared         # declared here: try blocks have their own scope
         try
             values = evaluator(pts)
             length(values) == length(pts) || throw(DimensionMismatch(
                 "run_batched!: evaluator returned $(length(values)) values for $(length(pts)) points"))
-            results = [_validate_result(opt, _batch_result(v)) for v in values]
+            prepared = [_prepare_observation(opt, θ, _batch_result(v))
+                        for (θ, v) in zip(pts, values)]
         catch
-            resize!(opt.pending, before)      # release this wave's proposals
+            resize!(opt.pending, before)      # validation failed: release this wave
             rethrow()
         end
-        recorded = [tell!(opt, θ, result) for (θ, result) in zip(pts, results)]
-        # notify only after the whole wave is recorded: a callback that throws cannot
-        # strand the remaining results in the pending queue
+        # stage the wave, commit the checkpoint once, then apply; a write failure keeps
+        # the staged results and their proposals so the retry does not re-evaluate
+        opt.uncommitted = prepared
+        _flush_uncommitted!(opt)
+        recorded = [p[1] for p in prepared]
         for observation in recorded
             opt.strategy.on_evaluate === nothing ||
                 opt.strategy.on_evaluate(opt, observation)

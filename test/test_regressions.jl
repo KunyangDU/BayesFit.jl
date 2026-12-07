@@ -109,6 +109,105 @@
         @test resume(old; with_constraints=true)[1][3] == Float64[]
     end
 
+    # ── sixth review: proposal identity, commit path, staging ────────────
+    @testset "a proposal round-trips through ask!/tell!" begin
+        # large offset, small span: the physical round trip must still identify the
+        # proposal that was issued
+        for space in (ParameterSpace(parameter(:x, 1.0e12, 1.0e12 + 1.0)),
+                      ParameterSpace(parameter(:x, 1.0e-3, 1.0e-2; scale=:log)))
+            strategy = OptimizationStrategy(KrigingModel,
+                [Phase(ExpectedImprovement(0.0), 4)]; initial_design=2, seed=5, verbose=false)
+            opt = BayesOptimizer(space, FunctionObjective(θ -> (θ[1] - 1.0e12)^2), strategy)
+            for _ in 1:4
+                proposal = ask!(opt)
+                tell!(opt, proposal, 0.0)          # verbatim round trip
+                @test isempty(opt.pending)
+            end
+            @test length(observations(opt)) == 4
+        end
+
+        # out-of-order returns still consume exactly one proposal each
+        space = ParameterSpace(parameter(:x, 1.0e12, 1.0e12 + 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 4)];
+            initial_design=2, seed=5, verbose=false)
+        opt = BayesOptimizer(space, FunctionObjective(θ -> θ[1]^2), strategy)
+        proposals = ask!(opt, 3)
+        for θ in reverse(proposals)
+            tell!(opt, θ, 0.0)
+            @test length(opt.pending) == 0 || length(opt.pending) < 3
+        end
+        @test isempty(opt.pending)
+    end
+
+    @testset "memory and checkpoint agree on one observation" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.csv")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 3)];
+            initial_design=1, seed=3, verbose=false, checkpoint=path)
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+        tell!(opt, [0.4], 0.01)
+        tell!(opt, [nextfloat(0.4)], 0.02)          # a correction with a float wobble
+        @test length(observations(opt)) == 1
+        rows = resume(path; names=parameter_names(space1))
+        @test length(rows) == 1
+        @test rows[1][2] ≈ 0.02                     # same latest value as in memory
+
+        tell!(opt, [0.4], EvaluationResult(0.02, :invalid, nothing))
+        @test length(observations(opt)) == 1
+        @test observations(opt)[1].status === :invalid
+        @test isempty(resume(path; names=parameter_names(space1)))
+    end
+
+    @testset "checkpoint write failure stages the wave" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.csv")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 4)];
+            initial_design=2, seed=7, verbose=false, checkpoint=path)
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+        calls = Ref(0)
+        evaluator = pts -> (calls[] += 1; [θ[1]^2 for θ in pts])
+
+        # make the checkpoint path unwritable by replacing it with a directory
+        rm(path)
+        mkdir(path)
+        @test_throws Exception run_batched!(opt; batch=6, evaluator=evaluator)
+        @test isempty(observations(opt))            # nothing applied
+        @test !isempty(opt.uncommitted)             # the wave is staged
+        @test length(opt.pending) == 6              # proposals kept for the retry
+
+        rm(path; force=true)                        # recover the path
+        run_batched!(opt; batch=6, evaluator=evaluator)
+        @test calls[] == 1                          # the evaluator was not re-run
+        @test length(observations(opt)) == 6
+        @test isempty(opt.pending)
+        @test length(readlines(path)) == 1 + 6      # header + six rows
+        @test allunique([o.iteration for o in observations(opt)])
+        @test length(resume(path; names=parameter_names(space1))) == 6
+    end
+
+    @testset "an independent pending point survives a failed batch" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.csv")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 4)];
+            initial_design=2, seed=8, verbose=false, checkpoint=path)
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+        independent = ask!(opt)                     # asked by the caller, not by the wave
+        @test length(opt.pending) == 1
+        rm(path); mkdir(path)
+        @test_throws Exception run_batched!(opt; batch=3,
+            evaluator=pts -> [θ[1]^2 for θ in pts])
+        @test length(opt.pending) == 4              # the caller's point + the staged wave
+        @test opt.pending[1][2] ≈ independent       # and it is still the first one
+        rm(path; force=true)
+        run_batched!(opt; batch=3, evaluator=pts -> [θ[1]^2 for θ in pts])
+        @test length(observations(opt)) == 5        # 3 staged + 2 more
+        @test length(opt.pending) == 1              # the caller's point is still pending
+        @test opt.pending[1][2] ≈ independent
+    end
+
     # ── fifth review: whole-batch validation, precedence, precision ──────
     @testset "batch status errors write nothing" begin
         strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 3)];
