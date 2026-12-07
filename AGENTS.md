@@ -34,7 +34,7 @@ best_parameters(res), best_value(res)
 ## 能力清单（都在库里，不用自己实现）
 
 - 参数：自由 / 固定 / 整数 / 类别 / **派生（ties，如 `Jzz = J1·δ`）**，线性或对数坐标
-- 代理模型：`KrigingModel`（Surrogates，可调 `p`）、`GaussianProcessModel`（自研）
+- 代理模型：`KrigingModel`（封装 `Surrogates.Kriging`，`p` 调光滑度）
 - 采集函数：EI、EI-plus（探索比例）、UCB、PI；候选池 + 可选**局部精修**
 - 预算：多阶段 `Phase`、批量 `ask!(opt, n)`（constant liar）、`run_batched!`
 - 断点：CSV checkpoint、`resume`、`warm_start`

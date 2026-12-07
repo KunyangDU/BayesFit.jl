@@ -8,8 +8,8 @@ black-box problems, written in an object-oriented style. It knows nothing about 
 physics of the problem it is applied to: you supply a parameter space, an objective and a
 budget strategy, and it returns a history, a best point and diagnostics.
 
-The surrogate model is `Surrogates.Kriging` by default, with a built-in Matern-5/2
-Gaussian process as an alternative. Everything else is delegated to established packages:
+The surrogate model is `Surrogates.Kriging` (power-exponential correlation, `theta` fitted
+by maximum likelihood). Everything else is delegated to established packages:
 `Distributions` (normal tail), `QuasiMonteCarlo` (Latin-hypercube designs),
 `Optim` (Nelder–Mead for hyperparameters and acquisition refinement), `JLD2` (persistence).
 
@@ -176,7 +176,7 @@ back to random search.
 | `integer_parameter`, `categorical_parameter` | integer and categorical coordinates |
 | `derived_parameter` | parameters fixed by a relation, e.g. `Jzz = J1 * δ` (not searched) |
 | `to_unit`, `from_unit` | physical ↔ unit-cube coordinates |
-| `AbstractSurrogateModel`, `KrigingModel`, `GaussianProcessModel`, `fit_surrogate`, `predict` | surrogate models |
+| `AbstractSurrogateModel`, `KrigingModel`, `fit_surrogate`, `predict` | surrogate model (wraps `Surrogates.Kriging`) |
 | `AbstractAcquisition`, `ExpectedImprovement`, `ExpectedImprovementPlus`, `UpperConfidenceBound`, `ProbabilityOfImprovement`, `score` | acquisition functions |
 | `AbstractResponse`, `CurveResponse`, `ScalarResponse` | reference data |
 | `AbstractLoss`, `QuadraticLoss`, `loss`, `residuals` | how residuals are aggregated |

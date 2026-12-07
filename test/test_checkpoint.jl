@@ -5,7 +5,7 @@
     @testset "write and read" begin
         dir = mktempdir()
         path = joinpath(dir, "run.csv")
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 4)]; initial_design=4, seed=9,
             verbose=false, checkpoint=path)
         res = optimize(space, FunctionObjective(quadratic), strategy)
@@ -31,7 +31,7 @@
         dir = mktempdir()
         path1 = joinpath(dir, "run1.csv")
         path2 = joinpath(dir, "run2.csv")
-        mkstrategy(path, warm, budget) = OptimizationStrategy(GaussianProcessModel,
+        mkstrategy(path, warm, budget) = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), budget)]; initial_design=3, seed=4,
             verbose=false, checkpoint=path, warm_start=warm)
 

@@ -15,7 +15,7 @@
 
     @testset "feasibility filtering costs no evaluations" begin
         constraint = FeasibilityConstraint(:simplex, θ -> θ[1] + θ[2] - 1.0)
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 8)]; initial_design=5, seed=21, verbose=false)
         res = optimize(space,
             FunctionObjective(quadratic; feasible=[constraint]), strategy)
@@ -34,7 +34,7 @@
         responses = [CurveResponse(:C, [1.0, 2.0], [0.4, 0.8]; style=:absolute)]
         objective = ResponseObjective(forward, responses, QuadraticLoss(:native);
             validity=[ValidityConstraint(:positive, out -> all(out.C .> 0))])
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 8)]; initial_design=6, seed=8, verbose=false)
         res = optimize(space, objective, strategy)
         @test res.n_invalid > 0                       # some evaluations were rejected

@@ -30,8 +30,8 @@
 
 1. 把物理参数映射到单位立方 `u ∈ [0,1]^d`（`ParameterSpace`）；单位立方让核函数长度
    尺度与物理量纲无关。
-2. 在单位立方上用已观测点拟合**高斯过程** `(μ(u), σ(u))`（`KrigingModel` 或
-   `GaussianProcessModel`）。
+2. 在单位立方上用已观测点拟合**高斯过程** `(μ(u), σ(u))`（`KrigingModel`，内含
+   `Surrogates.Kriging`）。
 3. 在候选池（默认 4096 点）上算**采集函数**（EI / EI-plus / UCB / PI），取最大者；
    采集函数用 `σ` 平衡"开发（μ 低）"和"探索（σ 大）"。
 4. 评估该点（一次昂贵正演），记入历史，回到 2。
@@ -53,7 +53,7 @@
 | `BayesFit.jl` | 模块入口、`include`、`export` | 加新文件/导出 |
 | `parameters.jl` | `FreeParameter` / `FixedParameter` / `IntegerParameter` / `CategoricalParameter` / `DerivedParameter`、`ParameterSpace`、`to_unit/from_unit` | 加新的参数形态（如 one-hot 类别） |
 | `utils.jl` | 正态分布与 LHS（委托 `Distributions` / `QuasiMonteCarlo`）、线性插值、候选池 | 加采样策略 |
-| `surrogates.jl` | `GaussianProcessModel`（自研 Matérn-5/2，超参用 `Optim.NelderMead` 拟合）、`KrigingModel`（Surrogates 封装）、`fit_surrogate`、`predict` | 加代理模型 |
+| `surrogates.jl` | `AbstractSurrogateModel`、`KrigingModel`（封装 `Surrogates.Kriging`）、`fit_surrogate`、`predict`、`_minimize`（`Optim.NelderMead` 封装） | 加代理模型 |
 | `acquisitions.jl` | `PoolContext`、EI / EI-plus / UCB / PI、`score` | 加采集函数 |
 | `responses.jl` | `CurveResponse` / `ScalarResponse`、`predictions` | 加数据类型（如二维 map） |
 | `losses.jl` | `QuadraticLoss`、`loss`、`residuals` | 加损失（χ²、Huber…） |
@@ -73,9 +73,9 @@ objectives → optimizer → results/checkpoint/io`。**物理代码永远不进
 | --- | --- | --- |
 | 正态分布 CDF/PDF | `Distributions` | 无理由自研 |
 | Latin-hypercube 设计 | `QuasiMonteCarlo` | 同上（已是 Surrogates 的依赖） |
-| 无约束最小化（GP 超参 MLE、采集函数精修） | `Optim.NelderMead` | 同上 |
+| 无约束最小化（采集函数精修） | `Optim.NelderMead` | 同上 |
 | 结果与后验持久化 | `JLD2` | 标准格式，用户已指定 |
-| 代理模型 | 默认 `Surrogates.Kriging`；另保留自研 Matérn-5/2 GP | 两种先验族；自研 GP 同时是独立测试引擎 |
+| 代理模型 | `Surrogates.Kriging`（唯一） | 已覆盖 `p` 调节的光滑度范围；自己的 GP 是重复实现，已删除 |
 | EI / EI-plus / UCB / PI | 自研（`score`） | 需要 `PoolContext` 与 plus 的探索语义，Surrogates 的采集函数绑定其自身 API |
 | 批量选点（constant liar） | 自研 | 要叠可行性过滤、`batch_min_distance`、可插拔采集函数 |
 | 检查点 CSV / resume | 自研 | 要人可读、跨版本续跑；`CSV.jl` 不在依赖树 |

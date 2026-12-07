@@ -65,7 +65,7 @@ export
     categorical_parameter, derived_parameter, is_derived,
     is_free, dimension, parameter_names, free_parameters, to_unit, from_unit, bounds,
     # surrogates
-    AbstractSurrogateModel, GaussianProcessModel, KrigingModel, fit_surrogate, predict,
+    AbstractSurrogateModel, KrigingModel, fit_surrogate, predict,
     # acquisitions
     AbstractAcquisition, ExpectedImprovement, ExpectedImprovementPlus,
     UpperConfidenceBound, ProbabilityOfImprovement, PoolContext, score,

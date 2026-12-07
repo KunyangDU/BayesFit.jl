@@ -20,7 +20,7 @@
 
         # an integer objective converges on an integer
         res = optimize(space, FunctionObjective(θ -> (θ[2] - 4)^2 + (θ[1] - 0.2)^2),
-            OptimizationStrategy(GaussianProcessModel,
+            OptimizationStrategy(KrigingModel,
                 [Phase(ExpectedImprovementPlus(0.5), 8)]; initial_design=6, seed=3,
                 verbose=false))
         @test best_parameters(res)[2] == 4.0
@@ -33,7 +33,7 @@
         space = ParameterSpace(parameter(:J1, 0.6, 1.4), parameter(:δ, 0.5, 1.2),
             derived_parameter(:Jzz, θ -> θ[1] * θ[2]))
         objective = FunctionObjective(θ -> (θ[3] - 0.9)^2 + (θ[1] - 1.0)^2)
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.4), 6), Phase(ExpectedImprovement(0.0), 6)];
             initial_design=8, seed=11, verbose=false, checkpoint=joinpath(mktempdir(), "d.csv"))
         res = optimize(space, objective, strategy)
@@ -76,7 +76,7 @@
     # ── P1-3 acquisition local refinement ─────────────────────────────────
     @testset "acquisition local refinement" begin
         space = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:y, 0.0, 1.0))
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.4), 8)]; initial_design=6, seed=7,
             verbose=false, local_refine=true, local_starts=6)
         res = optimize(space, FunctionObjective(quadratic), strategy)
@@ -88,7 +88,7 @@
         obj = FunctionObjective(quadratic; feasible=[constraint])
         opt = BayesOptimizer(space, obj, strategy)
         X = [[0.1, 0.1], [0.2, 0.2], [0.3, 0.3]]
-        surrogate = fit_surrogate(GaussianProcessModel, X, [1.0, 2.0, 3.0])
+        surrogate = fit_surrogate(KrigingModel, X, [1.0, 2.0, 3.0])
         empty_pts = Vector{Vector{Float64}}()
         @test BayesFit._acquisition_at(opt, surrogate, ExpectedImprovement(),
             [0.9, 0.9], X, empty_pts, 1.0, 1.0, 1.0) == -Inf
@@ -99,7 +99,7 @@
     # ── P1-4 posterior grid and JLD2 persistence ──────────────────────────
     @testset "posterior grid and JLD2" begin
         space = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:y, 0.0, 1.0))
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.4), 6)]; initial_design=6, seed=5,
             verbose=false)
         res = optimize(space, FunctionObjective(quadratic), strategy)
@@ -140,7 +140,7 @@
         # unconstrained optimum at x = 0.9, feasible region x <= 0.6
         constraint = ExpensiveConstraint(:xmax, θ -> θ[1] - 0.6)
         objective = FunctionObjective(θ -> (θ[1] - 0.9)^2; expensive=[constraint])
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.4), 10),
              Phase(ExpectedImprovement(0.0), 6)]; initial_design=6, seed=4, verbose=false)
         res = optimize(space, objective, strategy)

@@ -11,7 +11,7 @@ reference data ([`ResponseObjective`](@ref)).
 
 Everything happens in the unit cube: [`ParameterSpace`](@ref) maps physical parameters to
 `[0, 1]^d` (optionally on a log scale), a surrogate model ([`KrigingModel`](@ref) or
-[`GaussianProcessModel`](@ref)) is fitted to the observations, and an acquisition function
+`KrigingModel`) is fitted to the observations, and an acquisition function
 ([`ExpectedImprovement`](@ref), [`ExpectedImprovementPlus`](@ref),
 [`UpperConfidenceBound`](@ref), [`ProbabilityOfImprovement`](@ref)) scores a candidate
 pool. The best-scoring feasible candidate is evaluated and the loop repeats. The budget is
@@ -44,7 +44,6 @@ free_parameters
 
 ```@docs
 AbstractSurrogateModel
-GaussianProcessModel
 KrigingModel
 fit_surrogate
 predict

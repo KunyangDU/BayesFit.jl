@@ -3,7 +3,7 @@
     space = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:y, 0.0, 1.0))
 
     @testset "budget and bookkeeping" begin
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 4), Phase(ExpectedImprovement(0.0), 4)];
             initial_design=6, seed=7, verbose=false)
         @test total_budget(strategy) == 14
@@ -29,7 +29,7 @@
     @testset "fixed and log parameters" begin
         space2 = ParameterSpace(parameter(:a, 0.5),                    # fixed
             parameter(:b, 1.0e-2, 1.0e2; scale=:log))                  # log
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 10)]; initial_design=6, seed=3, verbose=false)
         res = optimize(space2, FunctionObjective(θ -> (log10(θ[2]) - 0.0)^2 + (θ[1] - 0.5)^2),
             strategy)
@@ -39,7 +39,7 @@
 
     @testset "failures are contained" begin
         failing(θ) = θ[1] > 0.8 ? error("boom") : quadratic(θ)
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 8)]; initial_design=6, seed=5, verbose=false)
         res = optimize(space, FunctionObjective(failing), strategy)
         @test res.n_failed >= 1
@@ -49,7 +49,7 @@
     end
 
     @testset "ask!/tell! protocol" begin
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 3)]; initial_design=3, seed=2, verbose=false)
         opt = BayesOptimizer(space, FunctionObjective(quadratic), strategy)
         θ = ask!(opt)
@@ -110,7 +110,7 @@
 
     @testset "time budget and evaluation callback" begin
         seen = Ref(0)
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 20)]; initial_design=4, seed=8, verbose=false,
             max_time=1.0e-9, on_evaluate=(opt, obs) -> (seen[] += 1))
         res = optimize(space, FunctionObjective(quadratic), strategy)
@@ -118,7 +118,7 @@
         @test length(observations(res)) < 24
         @test seen[] == length(observations(res))
 
-        strategy2 = OptimizationStrategy(GaussianProcessModel,
+        strategy2 = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 4)]; initial_design=4, seed=8, verbose=false,
             on_evaluate=(opt, obs) -> (seen[] += 1))
         seen[] = 0
@@ -128,7 +128,7 @@
     end
 
     @testset "warm start" begin
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 4)]; initial_design=6, seed=6, verbose=false,
             warm_start=[([0.3, 0.7], quadratic([0.3, 0.7]))])
         res = optimize(space, FunctionObjective(quadratic), strategy)
@@ -139,7 +139,7 @@
 
     @testset "batch proposals" begin
         # design-stage batch
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 6)]; initial_design=4, seed=1, verbose=false)
         opt = BayesOptimizer(space, FunctionObjective(quadratic), strategy)
         batch = ask!(opt, 3)
@@ -157,7 +157,7 @@
         @test all(o -> o.status === :ok, observations(opt))
 
         # model-stage batch: points are distinct and spread out
-        strategy2 = OptimizationStrategy(GaussianProcessModel,
+        strategy2 = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.5), 10)]; initial_design=4, seed=2,
             verbose=false, batch_min_distance=0.1)
         opt2 = BayesOptimizer(space, FunctionObjective(quadratic), strategy2)
@@ -186,7 +186,7 @@
     end
 
     @testset "batched driver" begin
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 8)]; initial_design=4, seed=15, verbose=false)
         opt = BayesOptimizer(space, FunctionObjective(quadratic), strategy)
 
@@ -218,7 +218,7 @@
     @testset "checkpoint and history files" begin
         dir = mktempdir()
         path = joinpath(dir, "history.csv")
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 4)]; initial_design=4, seed=9,
             verbose=false, checkpoint=path)
         res = optimize(space, FunctionObjective(quadratic), strategy)
@@ -233,7 +233,7 @@
     @testset "keep_outputs" begin
         forward(θ) = (x=[0.0, 1.0], C=[θ[1], 2θ[1]])
         responses = [CurveResponse(:C, [0.0, 1.0], [0.4, 0.8]; style=:absolute)]
-        strategy = OptimizationStrategy(GaussianProcessModel,
+        strategy = OptimizationStrategy(KrigingModel,
             [Phase(ExpectedImprovementPlus(0.3), 4)]; initial_design=4, seed=4,
             verbose=false, keep_outputs=true)
         res = fit(space, forward, responses; strategy=strategy)

@@ -27,7 +27,7 @@ Base.show(io::IO, p::Phase) = print(io, "Phase(", p.acquisition, ", ", p.budget,
 How to spend the evaluation budget.
 
   * `surrogate` — the surrogate model type, e.g. [`KrigingModel`](@ref) or
-    [`GaussianProcessModel`](@ref).
+    [`KrigingModel`](@ref).
   * `phases` — the acquisition schedule (see [`Phase`](@ref)).
   * `initial_design` — number of space-filling points evaluated before the first phase.
   * `pool_size` — number of candidate points scored per iteration.
