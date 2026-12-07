@@ -20,6 +20,7 @@ struct OptimizationResult
     n_invalid::Int
     n_rejected::Int
     elapsed::Float64
+    stop_reason::Symbol        # :budget（用完预算）或 :time（触及 max_time）
 end
 
 Base.show(io::IO, r::OptimizationResult) = begin
@@ -44,7 +45,7 @@ function result(opt::BayesOptimizer)
     best_obs = best(opt)
     return OptimizationResult(opt.space, copy(opt.observations), best_obs,
         n_ok + n_invalid + n_failed, n_failed, n_invalid, opt.nrejected,
-        time() - opt.started_at)
+        time() - opt.started_at, opt.stop_reason)
 end
 
 "The observation history of a result."

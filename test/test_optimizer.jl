@@ -62,6 +62,71 @@
         @test_throws Exception ask!(opt)   # budget exhausted
     end
 
+    @testset "surrogate options" begin
+        X = [[0.1, 0.2], [0.5, 0.5], [0.9, 0.1], [0.3, 0.8]]
+        y = [sum((x .- [0.4, 0.5]) .^ 2) for x in X]
+
+        default_model = fit_surrogate(KrigingModel, X, y)
+        @test default_model.p == [2.0, 2.0]
+        @test default_model.theta === nothing
+        @test isfinite(predict(default_model, [0.4, 0.5])[1])
+
+        rough = fit_surrogate(KrigingModel, X, y; p=1.0)
+        @test rough.p == [1.0, 1.0]
+        μ, σ = predict(rough, [0.4, 0.5])
+        @test isfinite(μ) && σ > 0
+
+        fixed = fit_surrogate(KrigingModel, X, y; p=[1.5, 1.5], theta=[2.0, 2.0])
+        @test fixed.theta == [2.0, 2.0]
+        @test fixed.optimize_theta == false
+
+        @test_throws ArgumentError fit_surrogate(KrigingModel, X, y; p=0.0)
+        @test_throws ArgumentError fit_surrogate(KrigingModel, X, y; p=3.0)
+        @test_throws ArgumentError fit_surrogate(KrigingModel, X, y; p=[1.0])
+        @test_throws ArgumentError fit_surrogate(KrigingModel, X, y; theta=[1.0])
+
+        # usable through the strategy (plumbing test: the roughness flows into the model)
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovementPlus(0.3), 4)];
+            initial_design=4, seed=12, verbose=false, surrogate_options=(p=1.0,))
+        res = optimize(space, FunctionObjective(quadratic), strategy)
+        @test length(observations(res)) == 8
+        @test isfinite(best_value(res))
+        @test best_value(res) <= maximum(o -> o.value, observations(res))
+    end
+
+    @testset "candidate deduplication" begin
+        # a pool large enough that the "never starve" fallback does not kick in
+        pool = [[0.1 + 0.04i, 0.5] for i in 0:19]
+        evaluated = [[0.1, 0.5]]
+        kept = BayesFit._dedup(pool, evaluated, 1.0e-4)
+        @test length(kept) == 19
+        @test all(u -> sqrt(sum(abs2, u .- evaluated[1])) > 1.0e-4, kept)
+        # a small pool falls back to the full pool rather than being emptied
+        small = [[0.1, 0.1], [0.1000001, 0.1], [0.1000002, 0.1]]
+        @test BayesFit._dedup(small, [[0.1, 0.1]], 1.0e-4) === small
+        @test BayesFit._dedup(pool, evaluated, 0.0) === pool
+        @test BayesFit._dedup(pool, Vector{Vector{Float64}}(), 1.0e-4) === pool
+    end
+
+    @testset "time budget and evaluation callback" begin
+        seen = Ref(0)
+        strategy = OptimizationStrategy(GaussianProcessModel,
+            [Phase(ExpectedImprovementPlus(0.3), 20)]; initial_design=4, seed=8, verbose=false,
+            max_time=1.0e-9, on_evaluate=(opt, obs) -> (seen[] += 1))
+        res = optimize(space, FunctionObjective(quadratic), strategy)
+        @test res.stop_reason === :time
+        @test length(observations(res)) < 24
+        @test seen[] == length(observations(res))
+
+        strategy2 = OptimizationStrategy(GaussianProcessModel,
+            [Phase(ExpectedImprovementPlus(0.3), 4)]; initial_design=4, seed=8, verbose=false,
+            on_evaluate=(opt, obs) -> (seen[] += 1))
+        seen[] = 0
+        res2 = optimize(space, FunctionObjective(quadratic), strategy2)
+        @test res2.stop_reason === :budget
+        @test seen[] == 8
+    end
+
     @testset "warm start" begin
         strategy = OptimizationStrategy(GaussianProcessModel,
             [Phase(ExpectedImprovementPlus(0.3), 4)]; initial_design=6, seed=6, verbose=false,

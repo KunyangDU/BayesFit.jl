@@ -97,6 +97,15 @@ optimize
 fit
 ```
 
+## Checkpoints and resuming
+
+```@docs
+Checkpoint
+checkpoint_names
+read_checkpoint
+resume
+```
+
 ## Results
 
 ```@docs

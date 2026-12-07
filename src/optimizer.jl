@@ -43,16 +43,33 @@ struct OptimizationStrategy{S<:AbstractSurrogateModel}
     verbose::Bool
     keep_outputs::Bool
     warm_start::Vector{Tuple{Vector{Float64},Float64}}
+    surrogate_options::NamedTuple
+    dedup_tolerance::Float64
+    max_time::Union{Nothing,Float64}
+    on_evaluate::Union{Nothing,Function}
     function OptimizationStrategy(surrogate::Type{S}, phases::AbstractVector{Phase};
         initial_design::Integer=8, seed::Integer=1, pool_size::Integer=4096,
         checkpoint::Union{Nothing,AbstractString}=nothing, verbose::Bool=true,
         keep_outputs::Bool=false,
-        warm_start::AbstractVector{<:Tuple{<:AbstractVector{<:Real},<:Real}}=Tuple{Vector{Float64},Float64}[]) where {S<:AbstractSurrogateModel}
+        warm_start::AbstractVector=Tuple{Vector{Float64},Float64}[],
+        surrogate_options::NamedTuple=NamedTuple(),
+        dedup_tolerance::Real=1.0e-8,
+        max_time::Union{Nothing,Real}=nothing,
+        on_evaluate::Union{Nothing,Function}=nothing) where {S<:AbstractSurrogateModel}
         isempty(phases) && throw(ArgumentError("OptimizationStrategy needs at least one phase"))
         initial_design >= 1 || throw(ArgumentError("initial_design must be >= 1"))
-        warm = Tuple{Vector{Float64},Float64}[(float.(t[1]), float(t[2])) for t in warm_start]
+        warm = Tuple{Vector{Float64},Float64}[]
+        for t in warm_start
+            (t isa Tuple && length(t) == 2 && t[1] isa AbstractVector && t[2] isa Real) ||
+                throw(ArgumentError("warm_start entries must be (θ::AbstractVector, value::Real) tuples"))
+            push!(warm, (float.(t[1]), float(t[2])))
+        end
+        dedup_tolerance >= 0 || throw(ArgumentError("dedup_tolerance must be >= 0"))
+        max_time === nothing || max_time > 0 || throw(ArgumentError("max_time must be > 0"))
         new{S}(surrogate, collect(phases), Int(initial_design), Int(seed), Int(pool_size),
-            checkpoint === nothing ? nothing : String(checkpoint), verbose, keep_outputs, warm)
+            checkpoint === nothing ? nothing : String(checkpoint), verbose, keep_outputs, warm,
+            surrogate_options, float(dedup_tolerance),
+            max_time === nothing ? nothing : float(max_time), on_evaluate)
     end
 end
 
@@ -102,23 +119,32 @@ mutable struct BayesOptimizer{S<:AbstractSurrogateModel}
     design_attempts::Int
     pending_u::Union{Nothing,Vector{Float64}}
     started_at::Float64
+    stop_reason::Symbol
 end
 
 function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
     strategy::OptimizationStrategy{S}; rng::Union{Nothing,Random.AbstractRNG}=nothing) where {S}
     rng === nothing && (rng = Random.MersenneTwister(strategy.seed))
+
     path = strategy.checkpoint
     if path !== nothing && !isfile(path)
         open(path, "w") do io
-            println(io, join(vcat("iteration", "phase", string.(parameter_names(space)),
-                "value", "status"), ","))
+            println(io, _checkpoint_header(space))
         end
     end
+
     opt = BayesOptimizer{S}(space, objective, strategy, rng, Observation[],
-        Dict{Tuple,Float64}(), 0, Vector{Vector{Float64}}(), 0, nothing, time())
+        Dict{Tuple,Float64}(), 0, Vector{Vector{Float64}}(), 0, nothing, time(), :budget)
+
+    # injected history: reuse known evaluations, and record them so that a later
+    # resume from the same checkpoint file does not lose them
     for (θ, value) in strategy.warm_start
-        push!(opt.observations, Observation(length(opt.observations) + 1, 0,
-            to_unit(space, θ), θ, value, :ok, 0.0, nothing))
+        observation = Observation(length(opt.observations) + 1, 0,
+            to_unit(space, θ), θ, value, :ok, 0.0, nothing)
+        push!(opt.observations, observation)
+        path === nothing && continue
+        _write_checkpoint_line!(path, observation.iteration, 0, observation.theta,
+            observation.value, "warm", 0.0)
     end
     return opt
 end
@@ -173,12 +199,27 @@ function _next_design_point!(opt::BayesOptimizer)
 end
 
 # ── model-based proposal ───────────────────────────────────────────────────
+"""
+    _dedup(pool, evaluated, tolerance)
+
+Drop candidates closer than `tolerance` (Euclidean, unit cube) to an already evaluated
+point. Falls back to the full pool if that would leave fewer than 8 candidates, so a
+tight tolerance can never starve the search.
+"""
+function _dedup(pool::Vector{Vector{Float64}}, evaluated::Vector{Vector{Float64}},
+    tolerance::Float64)
+    (tolerance <= 0 || isempty(evaluated)) && return pool
+    filtered = [u for u in pool if minimum(sqrt(sum(abs2, u .- x)) for x in evaluated) > tolerance]
+    return length(filtered) >= 8 ? filtered : pool
+end
+
 function _model_proposal!(opt::BayesOptimizer, phase::Phase)
     X = [o.u for o in opt.observations if o.status === :ok]
     y = [o.value for o in opt.observations if o.status === :ok]
     isempty(X) && return _next_design_point!(opt)
 
-    surrogate = fit_surrogate(opt.strategy.surrogate, X, y; rng=opt.rng)
+    surrogate = fit_surrogate(opt.strategy.surrogate, X, y; rng=opt.rng,
+        opt.strategy.surrogate_options...)
     fmin = minimum(y)
     incumbent = X[argmin(y)]
 
@@ -198,6 +239,8 @@ function _model_proposal!(opt::BayesOptimizer, phase::Phase)
     isempty(feasible_pool) &&
         error("BayesFit: no feasible candidate found; the feasible region is too small, " *
               "reparameterize the constraint instead of filtering it")
+
+    feasible_pool = _dedup(feasible_pool, X, opt.strategy.dedup_tolerance)
 
     predicted = [predict(surrogate, u) for u in feasible_pool]
     sigmas = [p[2] for p in predicted]
@@ -251,13 +294,9 @@ function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::Evaluati
     opt.pending_u = nothing
 
     if opt.strategy.checkpoint !== nothing
-        open(opt.strategy.checkpoint, "a") do io
-            @printf(io, "%d,%d,", observation.iteration, observation.phase)
-            for v in observation.theta
-                @printf(io, "%.10g,", v)
-            end
-            @printf(io, "%.10g,%s,%.3f\n", observation.value, observation.status, elapsed)
-        end
+        _write_checkpoint_line!(opt.strategy.checkpoint, observation.iteration,
+            observation.phase, observation.theta, observation.value, string(observation.status),
+            elapsed)
     end
     if opt.strategy.verbose
         @printf("  [%3d] phase %d  value = %.6g  %s\n", observation.iteration,
@@ -274,10 +313,17 @@ Drive the optimizer until the budget is exhausted and return the result.
 """
 function run!(opt::BayesOptimizer)
     opt.started_at = time()
+    opt.stop_reason = :budget
     total = total_budget(opt.strategy)
     while length(opt.observations) < total
         θ = ask!(opt)
-        tell!(opt, θ, evaluate(opt.objective, θ))
+        observation = tell!(opt, θ, evaluate(opt.objective, θ))
+        opt.strategy.on_evaluate === nothing ||
+            opt.strategy.on_evaluate(opt, observation)
+        if opt.strategy.max_time !== nothing && time() - opt.started_at >= opt.strategy.max_time
+            opt.stop_reason = :time
+            break
+        end
     end
     return result(opt)
 end

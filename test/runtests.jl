@@ -8,4 +8,5 @@ using BayesFit
     include("test_acquisitions.jl")
     include("test_optimizer.jl")
     include("test_constraints.jl")
+    include("test_checkpoint.jl")
 end

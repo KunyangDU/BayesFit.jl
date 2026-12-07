@@ -83,6 +83,29 @@ weights are applied, so a 100-point curve does not swamp a scalar of equal weigh
 | `covariance` | `n × n` covariance of the reference values → Mahalanobis residuals |
 | `extract = out -> ...` | transform the forward output before comparison (units, derived quantities) |
 
+## Longer runs: checkpoints, resuming, time limits
+
+`checkpoint = "run.csv"` appends one line per evaluation (`iteration, phase, θ…, value,
+status, elapsed`). Resume a run without re-evaluating anything:
+
+```julia
+rows = resume("run.csv"; names = parameter_names(space))   # Vector{(θ, value)}
+strategy = OptimizationStrategy(KrigingModel, phases;
+                                checkpoint = "run2.csv",    # ← write to a new file
+                                warm_start = rows)
+```
+
+Injected points count toward the budget, are written to the new checkpoint with status
+`warm`, and are used by the surrogate from the first iteration on. Other budget controls:
+
+```julia
+strategy = OptimizationStrategy(KrigingModel, phases;
+    max_time = 3600.0,                       # seconds; stop_reason becomes :time
+    on_evaluate = (opt, obs) -> @info "eval" obs.iteration obs.value,
+    surrogate_options = (p = 1.0,),          # Kriging roughness (default p = 2)
+    dedup_tolerance = 1e-6)                  # skip candidates this close to evaluated points
+```
+
 ## Constraints
 
 Two kinds, with very different costs:
@@ -120,6 +143,7 @@ back to random search.
 | `Phase`, `OptimizationStrategy` | budget schedule |
 | `BayesOptimizer`, `ask!`, `tell!`, `run!` | the optimizer object |
 | `OptimizationResult`, `best_parameters`, `best_value`, `history_table`, `write_history` | results |
+| `Checkpoint`, `read_checkpoint`, `resume`, `checkpoint_names` | checkpoint files and resuming |
 | `optimize`, `fit` | one-shot entry points |
 
 ## Design notes

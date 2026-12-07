@@ -51,6 +51,7 @@ include("constraints.jl")
 include("objectives.jl")
 include("optimizer.jl")
 include("results.jl")
+include("checkpoint.jl")
 
 export
     # parameters
@@ -75,6 +76,8 @@ export
     # results
     OptimizationResult, best_parameters, best_value, history_table, write_history,
     write_residuals,
+    # checkpoints
+    Checkpoint, checkpoint_names, read_checkpoint, resume,
     # convenience
     optimize, fit
 
