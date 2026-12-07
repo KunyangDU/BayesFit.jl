@@ -172,10 +172,16 @@
             @test sqrt(sum(abs2, u[i] .- u[j])) >= 0.099
         end
 
+        # numeric tell! (cluster worker path)
+        θtest = ask!(opt2)
+        tell!(opt2, θtest, 0.25)
+        @test observations(opt2)[end].value == 0.25
+        @test observations(opt2)[end].status === :ok
+
         # the budget counts pending proposals
         remaining = total_budget(strategy2) - length(observations(opt2)) - length(opt2.pending)
-        @test remaining == 5
-        @test length(ask!(opt2, 100)) == 5
+        @test remaining == 4
+        @test length(ask!(opt2, 100)) == 4
         @test_throws Exception ask!(opt2)
     end
 

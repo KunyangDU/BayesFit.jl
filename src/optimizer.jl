@@ -392,6 +392,16 @@ function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::Evaluati
 end
 
 """
+    tell!(optimizer, θ, value::Real; status = :ok)
+
+Convenience wrapper for remote/asynchronous workflows where the value comes back as a
+plain number (e.g. from a cluster worker) instead of an [`EvaluationResult`](@ref).
+"""
+tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, value::Real;
+    status::Symbol=:ok) =
+    tell!(opt, θ, EvaluationResult(float(value), status, nothing))
+
+"""
     run!(optimizer) -> OptimizationResult
 
 Drive the optimizer until the budget is exhausted and return the result.

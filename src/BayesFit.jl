@@ -69,7 +69,8 @@ export
     # constraints
     AbstractConstraint, FeasibilityConstraint, ValidityConstraint, satisfied,
     # objectives
-    AbstractObjective, FunctionObjective, ResponseObjective, evaluate, is_feasible,
+    AbstractObjective, EvaluationResult, FunctionObjective, ResponseObjective, evaluate,
+    is_feasible,
     # strategy and optimizer
     Phase, OptimizationStrategy, Observation, BayesOptimizer, total_budget,
     ask!, tell!, run!, best, observations, result,
