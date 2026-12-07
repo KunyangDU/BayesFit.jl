@@ -62,7 +62,8 @@ function posterior_grid(opt::BayesOptimizer; dims::NTuple{2,Int}=(1, 2),
     n >= 2 || throw(ArgumentError("posterior_grid: n must be >= 2"))
 
     X, y = _training_data(opt)
-    isempty(X) && error("posterior_grid: no successful observation to fit the surrogate on")
+    length(X) >= 2 || error("posterior_grid: at least two successful evaluations are " *
+                            "needed to fit a surrogate")
     best_obs = best(opt)
     best_u = best_obs === nothing ? X[argmin(y)] : best_obs.u
 

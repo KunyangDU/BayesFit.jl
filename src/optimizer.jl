@@ -55,9 +55,13 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
     rng === nothing && (rng = Random.MersenneTwister(strategy.seed))
 
     path = strategy.checkpoint
-    if path !== nothing && !isfile(path)
-        open(path, "w") do io
-            println(io, _checkpoint_header(space))
+    if path !== nothing
+        if !isfile(path)
+            open(path, "w") do io
+                println(io, _checkpoint_header(space))
+            end
+        else
+            _migrate_checkpoint!(path)      # old files get the constraints column
         end
     end
 
@@ -187,7 +191,7 @@ batch points.
 """
 function _propose_one!(opt::BayesOptimizer, acquisition::AbstractAcquisition,
     X::Vector{Vector{Float64}}, y::Vector{Float64}, proposed::Vector{Vector{Float64}},
-    constraint_models=nothing)
+    constraint_models=nothing, seen::Set=Set{Any}())
     surrogate = fit_surrogate(opt.strategy.surrogate, X, y; rng=opt.rng,
         opt.strategy.surrogate_options...)
     fmin = minimum(y)
@@ -214,13 +218,9 @@ function _propose_one!(opt::BayesOptimizer, acquisition::AbstractAcquisition,
     feasible_pool = _dedup(feasible_pool, evaluated, opt.strategy.dedup_tolerance)
     feasible_pool = _dedup(feasible_pool, proposed, opt.strategy.batch_min_distance)
 
-    # integer/categorical coordinates decode many unit-cube points to the same θ:
-    # skip candidates whose decoded parameters are already evaluated or proposed
-    known = Set(Tuple(round.(o.theta; digits=9)) for o in opt.observations)
-    for u in proposed
-        push!(known, Tuple(round.(from_unit(opt.space, u); digits=9)))
-    end
-    filter!(u -> !(Tuple(round.(from_unit(opt.space, u); digits=9)) in known), feasible_pool)
+    # skip candidates that are already evaluated, already pending, or proposed earlier in
+    # this batch (discrete coordinates decode many unit-cube points onto the same θ)
+    filter!(u -> !(_search_key(opt.space, u) in seen), feasible_pool)
     isempty(feasible_pool) && return nothing
 
     predicted = [predict(surrogate, u) for u in feasible_pool]
@@ -333,6 +333,34 @@ function _acquisition_at(opt::BayesOptimizer, surrogate, acquisition::AbstractAc
 end
 
 """
+    _search_key(space, u) -> Tuple
+
+Identity of a proposal in the **searched** coordinates: continuous parameters are keyed by
+their unit-cube coordinate, integer/categorical ones by their decoded value. Using this
+instead of rounding physical coordinates keeps a narrow range such as `[1e-12, 2e-12]`
+from collapsing while still deduplicating discrete choices.
+"""
+function _search_key(space::ParameterSpace, u::Vector{Float64})
+    parts = Vector{Float64}(undef, length(space.free_indices))
+    for (k, i) in enumerate(space.free_indices)
+        p = space.parameters[i]
+        parts[k] = p isa FreeParameter ? round(u[k]; digits=9) : from_unit(p, u[k])
+    end
+    return Tuple(parts)
+end
+
+"Relative distance between two parameter vectors, restricted to the searched coordinates."
+function _search_distance(space::ParameterSpace, a::AbstractVector, b::AbstractVector)
+    d = 0.0
+    for i in space.free_indices
+        scale = max(1.0, abs(a[i]), abs(b[i]))
+        δ = (a[i] - b[i]) / scale
+        d += δ * δ
+    end
+    return sqrt(d)
+end
+
+"""
     _design_point_unique!(opt, seen) -> Union{Nothing, Vector{Float64}}
 
 Next initial-design point whose decoded parameters are not in `seen`; `nothing` when the
@@ -341,8 +369,8 @@ the same θ).
 """
 function _design_point_unique!(opt::BayesOptimizer, seen::Set; attempts::Int=10_000)
     for _ in 1:attempts
-        u, θ = _next_design_point!(opt)
-        Tuple(round.(θ; digits=9)) in seen && continue
+        u, _ = _next_design_point!(opt)
+        _search_key(opt.space, u) in seen && continue
         return u
     end
     return nothing
@@ -364,7 +392,7 @@ function _unique_random_point!(opt::BayesOptimizer, seen::Set; attempts::Int=10_
             opt.nrejected += 1
             continue
         end
-        Tuple(round.(θ; digits=9)) in seen && continue
+        _search_key(opt.space, u) in seen && continue
         return u
     end
     return nothing
@@ -384,14 +412,17 @@ function _propose_batch!(opt::BayesOptimizer, n::Int)
     # the constraint surrogates only see real evaluations, which do not change inside a
     # batch, so fit them once instead of once per proposal
     constraint_models = _constraint_surrogates(opt)
-    seen = Set(Tuple(round.(o.theta; digits=9)) for o in opt.observations)
+    seen = Set(_search_key(opt.space, o.u) for o in opt.observations)
+    for u in opt.pending                      # cross-batch duplicates are possible when
+        push!(seen, _search_key(opt.space, u)) # ask! is called more than once per batch
+    end
     for k in 1:n
         position = base + k
         if _phase_index(opt, position) == 0
             u = _design_point_unique!(opt, seen)
             u === nothing && break
             push!(us, u)
-            push!(seen, Tuple(round.(from_unit(opt.space, u); digits=9)))
+            push!(seen, _search_key(opt.space, u))
             continue
         end
         X, y = _training_data(opt)
@@ -399,13 +430,13 @@ function _propose_batch!(opt::BayesOptimizer, n::Int)
             u = _unique_random_point!(opt, seen)
             u === nothing && break
             push!(us, u)
-            push!(seen, Tuple(round.(from_unit(opt.space, u); digits=9)))
+            push!(seen, _search_key(opt.space, u))
             continue
         end
         acquisition = opt.strategy.phases[_phase_index(opt, position)].acquisition
         Xfit = vcat(X, us)
         yfit = vcat(y, fill(minimum(y), length(us)))      # constant liar
-        u = _propose_one!(opt, acquisition, Xfit, yfit, us, constraint_models)
+        u = _propose_one!(opt, acquisition, Xfit, yfit, us, constraint_models, seen)
         u === nothing && break                # search space exhausted
         push!(us, u)
     end
@@ -462,13 +493,13 @@ function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::Evaluati
         u = uθ
     else
         # an asynchronous worker may return a point that was never proposed (or return
-        # out of order): only consume a pending proposal when the *decoded* parameters
-        # match. Comparing unit-cube coordinates would fail for integer/categorical
-        # coordinates, whose decode rounds several unit values onto the same θ.
+        # out of order): only consume a pending proposal when the *searched* coordinates
+        # match. Fixed/derived parameters are ignored (a fixed 1e12 would swamp the
+        # tolerance) and integer/categorical ones are compared by decoded value.
         decoded = [from_unit(opt.space, p) for p in opt.pending]
-        distances = [sqrt(sum(abs2, q .- θ)) for q in decoded]
+        distances = [_search_distance(opt.space, q, θ) for q in decoded]
         i = argmin(distances)
-        if distances[i] <= 1.0e-9 * max(1.0, maximum(abs, θ))
+        if distances[i] <= 1.0e-9
             u = opt.pending[i]
             deleteat!(opt.pending, i)
         else
@@ -548,6 +579,37 @@ caller, which keeps the scheduler out of the library.
 Failed evaluations should come back as `NaN` (recorded as invalid) or throw from inside
 the evaluator if the whole batch failed.
 """
+function _batch_result(v)
+    if v isa EvaluationResult
+        return v
+    elseif v isa Real
+        value = float(v)
+        return EvaluationResult(value, isfinite(value) ? :ok : :invalid, nothing)
+    elseif v isa Tuple
+        ok = length(v) == 2 && v[1] isa Real && v[2] isa AbstractVector &&
+             all(x -> x isa Real, v[2])
+        ok || throw(ArgumentError("run_batched!: a tuple element must be " *
+                                  "(value::Real, constraints::Vector{<:Real})"))
+        value = float(v[1])
+        return EvaluationResult(value, isfinite(value) ? :ok : :invalid, nothing,
+            collect(Float64, v[2]))
+    end
+    throw(ArgumentError("run_batched!: evaluator must return Real, (value, constraints) " *
+                        "tuples or EvaluationResult values, got $(typeof(v))"))
+end
+
+"""
+    run_batched!(optimizer; batch = 4, evaluator, on_wave = nothing)
+
+Evaluate one wave of provisions at a time. `evaluator(points)` must return one value per
+point, where a value may be a `Real`, a `(value, constraint_violations)` tuple or an
+[`EvaluationResult`](@ref); `on_wave(optimizer, wave, points, results)` is called after the
+wave has been recorded.
+
+If the evaluator throws or returns something malformed, the proposals of that wave are
+released and the error is rethrown, so the budget is not consumed by points that will
+never be evaluated and a later retry still has the full budget.
+"""
 function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function,
     on_wave::Union{Nothing,Function}=nothing)
     batch > 0 || throw(ArgumentError("run_batched!: batch must be positive"))
@@ -556,41 +618,29 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
     total = total_budget(opt.strategy)
     wave = 0
     while length(opt.observations) + length(opt.pending) < total
+        before = length(opt.pending)
         pts = ask!(opt, min(batch, total - length(opt.observations) - length(opt.pending)))
         if isempty(pts)
             opt.stop_reason = :exhausted
             break
         end
         wave += 1
-        values = try
-            evaluator(pts)
+        local results
+        try
+            values = evaluator(pts)
+            length(values) == length(pts) || throw(DimensionMismatch(
+                "run_batched!: evaluator returned $(length(values)) values for $(length(pts)) points"))
+            results = [_batch_result(v) for v in values]     # validate the whole wave first
         catch
-            # the batch never produced results: release the proposals so the budget is
-            # not silently consumed by points that will never be told
-            for p in pts
-                i = findfirst(==(p), opt.pending)
-                i === nothing || deleteat!(opt.pending, i)
-            end
+            resize!(opt.pending, before)      # release this wave's proposals
             rethrow()
         end
-        length(values) == length(pts) || throw(DimensionMismatch(
-            "run_batched!: evaluator returned $(length(values)) values for $(length(pts)) points"))
-        for v in values
-            v isa EvaluationResult || v isa Tuple || v isa Real ||
-                throw(ArgumentError("run_batched!: evaluator must return Real, (value, constraints) tuples or EvaluationResult, got $(typeof(v))"))
-        end
-        for (θ, v) in zip(pts, values)
-            observation = if v isa EvaluationResult
-                tell!(opt, θ, v)
-            elseif v isa Tuple
-                tell!(opt, θ, float(v[1]); constraints=collect(Float64, v[2]))
-            else
-                tell!(opt, θ, float(v))
-            end
+        for (θ, result) in zip(pts, results)
+            observation = tell!(opt, θ, result)
             opt.strategy.on_evaluate === nothing ||
                 opt.strategy.on_evaluate(opt, observation)
         end
-        on_wave === nothing || on_wave(opt, wave, pts, values)
+        on_wave === nothing || on_wave(opt, wave, pts, results)
         if opt.strategy.max_time !== nothing && time() - opt.started_at >= opt.strategy.max_time
             opt.stop_reason = :time
             break

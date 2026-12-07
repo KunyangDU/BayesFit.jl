@@ -88,7 +88,7 @@ function read_checkpoint(path::AbstractString)
 end
 
 """
-    resume(path; names = nothing, statuses = ("ok", "warm"), with_constraints = false)
+    resume(path; names = nothing, statuses = ("ok", "warm"), with_constraints = true)
 
 Read a checkpoint and return the `(θ, value)` pairs suitable for the `warm_start`
 keyword of [`OptimizationStrategy`](@ref), so that a run continues from where it
@@ -99,9 +99,9 @@ from injected warm-start points). If `names` is given, the checkpoint columns ar
 checked against it, which catches the usual mistake of resuming into a different search
 space.
 
-With `with_constraints = true` each row is `(θ, value, constraint_violations)`; an empty
-violation vector means the file predates constraint recording, i.e. **unknown**, and such
-points are not treated as feasible by `best`.
+Each row is `(θ, value, constraint_violations)` by default; an empty violation vector means
+the file predates constraint recording, i.e. **unknown**, and such points are not treated as
+feasible by `best`. Pass `with_constraints = false` for the legacy `(θ, value)` form.
 
 ```julia
 rows = resume(path; names = parameter_names(space), with_constraints = true)
@@ -109,7 +109,7 @@ strategy = OptimizationStrategy(...; warm_start = rows)
 ```
 """
 function resume(path::AbstractString; names::Union{Nothing,Vector{Symbol}}=nothing,
-    statuses::Tuple{Vararg{String}}=("ok", "warm"), with_constraints::Bool=false)
+    statuses::Tuple{Vararg{String}}=("ok", "warm"), with_constraints::Bool=true)
     checkpoint = read_checkpoint(path)
     if names !== nothing
         expected = String.(string.(names))
@@ -124,6 +124,29 @@ function resume(path::AbstractString; names::Union{Nothing,Vector{Symbol}}=nothi
               (checkpoint.theta[i], checkpoint.value[i]))
     end
     return rows
+end
+
+"""
+    _migrate_checkpoint!(path)
+
+Rewrite a checkpoint written before the `constraints` column in the current format, so
+that appending new rows cannot mix column layouts. Existing rows get an empty (unknown)
+constraint field.
+"""
+function _migrate_checkpoint!(path::AbstractString)
+    isfile(path) || return nothing
+    lines = readlines(path)
+    isempty(lines) && return nothing
+    header = split(lines[1], ',')
+    _layout(header)[1] && return nothing
+    body = [line for line in lines[2:end] if !isempty(strip(line))]
+    open(path, "w") do io
+        println(io, join(vcat(String.(header), "constraints"), ","))
+        for line in body
+            println(io, line, ",")
+        end
+    end
+    return nothing
 end
 
 # ── internal writer ────────────────────────────────────────────────────────

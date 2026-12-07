@@ -141,13 +141,20 @@ ScalarResponse(:intC, 3.2; extract = o -> sum(diff(o.x) .* (o.C[1:end-1] .+ o.C[
 ### 3.3 损失
 
 ```julia
-QuadraticLoss(:log10; floor = 1e-300)            # 第一个位置参数：:log10 或 :native
+QuadraticLoss(:log10; floor = 1e-300, min_coverage = 1.0)
+# 第一个位置参数：:log10 / :native
+# min_coverage：预测必须覆盖的"有限参考点"比例；默认 1.0 = 缺一个就判 :invalid
 loss(l, responses, predictions)                  # 一般不用手调
 residuals(l, response, prediction)               # 逐点残差（诊断用）
 ```
 
 总损失 = `Σ wᵢ·(1/Nᵢ)Σ rᵢⱼ² / Σ wᵢ`，**每条目标先内部平均**，所以 100 点曲线不会
 淹没 1 个标量。
+
+参考值里的 `NaN` 是"缺测掩码"（不计入覆盖率），预测里的 `NaN` 是"模型没给值"。
+默认 `min_coverage = 1.0`：有限参考点必须全部被预测到，否则该次评估判 `:invalid` ——
+这样"只预测一半"不会比"完整预测但略有误差"得分更高。正演故意只覆盖部分网格时，
+显式降低 `min_coverage`（例如 0.5）。
 
 ### 3.4 约束（三种，成本依次递增）
 
@@ -171,8 +178,9 @@ expensive = [ExpensiveConstraint(:xmax, θ -> θ[1] - 0.6)]      # 要跑一次�
 "违反量 GP"，把采集函数乘上可行概率 `Φ(-μ_g/σ_g)`，并用**可行观测**的最优值作 EI 的
 incumbent（否则 EI 会一直追不可行区的更优点）。没有约束值时该约束自动失效；
 `best`/`best_parameters` 在有昂贵约束时只挑可行点（全不可行才回退；约束值未知的观测不算可行）。
-检查点会把约束值写进 `constraints` 列，`resume(...; with_constraints=true)` 可一并恢复；
-旧文件没有该列时约束值视为"未知"。
+检查点会把约束值写进 `constraints` 列，`resume` **默认**返回 `(θ, value, violations)`，
+旧文件没有该列时约束值视为"未知"（`with_constraints=false` 可退回旧的两元组）。
+以旧格式文件作 `checkpoint` 续跑时，打开时会先就地迁移到新格式，不会新旧列混写。
 
 ### 3.5 目标
 
@@ -237,6 +245,7 @@ fit(space, forward, responses;
 res = fit(...)
 best_parameters(res) / best_value(res) / observations(res)
 res.stop_reason        # :budget / :time / :exhausted（离散空间被评估完）
+# run_batched! 的 on_wave(opt, wave, pts, results) 收到的是 EvaluationResult 向量
 res.n_evaluations / res.n_failed / res.n_invalid / res.n_rejected
 history_table(res)     # 打印
 write_history(res, "h.csv")
@@ -251,7 +260,7 @@ load_result("runs/result.jld2")
 
 # 断点
 cp = read_checkpoint("checkpoint.csv")   # 列: iteration,phase,<params>,value,status,elapsed,constraints
-rows = resume("checkpoint.csv"; names=parameter_names(space))   # Vector{(θ, value)}
+rows = resume("checkpoint.csv"; names=parameter_names(space))   # Vector{(θ, value, violations)}
 rows = resume("checkpoint.csv"; with_constraints=true)  # 3 元组，续跑保留昂贵约束值
 strategy = OptimizationStrategy(...; warm_start=rows, checkpoint="new.csv")
 ```
@@ -381,7 +390,8 @@ space = ParameterSpace(parameter(:J, 0.6, 1.4), parameter(:Δ, 0.4, 1.2), parame
 | 结果随 `seed` 差很多 | 预算太小 / 目标多峰 | 加大 `initial_design`，或跑 2–3 个种子取最优 |
 | 维度 8+ 后明显退化 | 候选池随机撒点在高维无效 | `local_refine=true`；减少维度或分批 |
 | cEI 仍往不可行区跑 | 早期没有可行点，或约束值没返回 | 检查 `observations[i].constraints` 非空；给更多初始点 |
-| 预测整体为 NaN 却是"最优" | 全缺失预测现在判 `:invalid`；旧版会返回 -300 | 升级后自动消失；部分缺失请确认覆盖率 |
+| 预测整体为 NaN 却是"最优" | 全缺失预测判 `:invalid`；旧版会返回 -300 | 升级后自动消失 |
+| 部分缺失的预测仍被选为最优 | 默认要求 100% 覆盖，部分缺失也判 `:invalid` | 若正演只覆盖部分网格，设 `min_coverage=0.5` |
 | 整数/类别空间很快停下 | 所有离散点都评估过了 | `res.stop_reason == :exhausted`；这是预期行为 |
 
 ---

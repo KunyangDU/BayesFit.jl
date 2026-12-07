@@ -21,14 +21,24 @@ L = \\frac{\\sum_i w_i \\frac{1}{N_i}\\sum_j r_{ij}^2}{\\sum_i w_i}
 Each response is averaged **inside itself first**, so a 100-point curve does not dominate a
 scalar response of the same weight. `design = :log10` returns `log10(max(L, floor))`; the
 loss floor only matters when the data are exactly reproducible.
+
+`min_coverage` is the fraction of the **finite reference points** that the prediction must
+cover. `NaN` in the reference masks a point out; `NaN` in the prediction is missing output.
+The default `1.0` means every reference point has to be predicted, so a model that returns
+`NaN` on half of the grid cannot look better than one that predicts everything. Lower it
+(e.g. `0.5`) when the forward model intentionally covers only part of the grid.
 """
 struct QuadraticLoss <: AbstractLoss
     design::Symbol
     floor::Float64
-    function QuadraticLoss(design::Symbol=:log10; floor::Real=1.0e-300)
+    min_coverage::Float64
+    function QuadraticLoss(design::Symbol=:log10; floor::Real=1.0e-300,
+        min_coverage::Real=1.0)
         design in (:log10, :native) ||
             throw(ArgumentError("QuadraticLoss: design must be :log10 or :native"))
-        new(design, float(floor))
+        0.0 <= min_coverage <= 1.0 ||
+            throw(ArgumentError("QuadraticLoss: min_coverage must lie in [0, 1]"))
+        new(design, float(floor), float(min_coverage))
     end
 end
 
@@ -84,8 +94,20 @@ function residuals(::AbstractLoss, r::ScalarResponse, prediction::AbstractVector
 end
 
 # ── aggregation ────────────────────────────────────────────────────────────
+"Fraction of the finite reference points that the prediction covers."
+function _coverage(r::CurveResponse, prediction::AbstractVector{<:Real})
+    n_ref = count(isfinite, r.y)
+    n_ref == 0 && return NaN
+    return count(i -> isfinite(r.y[i]) && isfinite(prediction[i]), eachindex(r.y)) / n_ref
+end
+
+_coverage(r::ScalarResponse, prediction::AbstractVector{<:Real}) =
+    (isfinite(r.y) && isfinite(prediction[1])) ? 1.0 : 0.0
+
 "Unweighted mean squared residual of one response (including covariance)."
-function _response_loss(r::CurveResponse, prediction::AbstractVector{<:Real})
+function _response_loss(l::QuadraticLoss, r::CurveResponse, prediction::AbstractVector{<:Real})
+    coverage = _coverage(r, prediction)
+    (isnan(coverage) || coverage < l.min_coverage) && return NaN
     if r.covariance !== nothing
         idx = [i for i in eachindex(r.y) if isfinite(r.y[i]) && isfinite(prediction[i])]
         n = length(idx)
@@ -107,7 +129,8 @@ function _response_loss(r::CurveResponse, prediction::AbstractVector{<:Real})
     return n == 0 ? NaN : rss / n
 end
 
-function _response_loss(r::ScalarResponse, prediction::AbstractVector{<:Real})
+function _response_loss(l::QuadraticLoss, r::ScalarResponse, prediction::AbstractVector{<:Real})
+    _coverage(r, prediction) < l.min_coverage && return NaN
     res = residuals(QuadraticLoss(:native), r, prediction)
     x = res[1]
     return isfinite(x) ? x * x : NaN
@@ -125,7 +148,7 @@ function loss(l::QuadraticLoss, responses::AbstractVector{<:AbstractResponse},
     total = 0.0
     weight_sum = 0.0
     for (r, p) in zip(responses, model_predictions)
-        part = _response_loss(r, p)
+        part = _response_loss(l, r, p)
         isnan(part) && return NaN          # a response with no usable point
         total += r.weight * part
         weight_sum += r.weight

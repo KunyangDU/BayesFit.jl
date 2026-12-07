@@ -20,6 +20,7 @@ split into [`Phase`](@ref) objects so that exploration can be scheduled explicit
 ## Search space
 
 ```@docs
+BayesFit
 AbstractParameter
 FixedParameter
 FreeParameter

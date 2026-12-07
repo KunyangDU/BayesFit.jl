@@ -106,7 +106,7 @@ responses = [
 ]
 
 result = fit(space, forward, responses;             # uses QuadraticLoss(:log10)
-             loss_function = QuadraticLoss(:log10),
+             loss_function = QuadraticLoss(:log10),          # min_coverage = 1.0 by default
              strategy = strategy)
 ```
 
@@ -129,7 +129,7 @@ weights are applied, so a 100-point curve does not swamp a scalar of equal weigh
 status, elapsed`). Resume a run without re-evaluating anything:
 
 ```julia
-rows = resume("run.csv"; names = parameter_names(space))   # Vector{(θ, value)}
+rows = resume("run.csv"; names = parameter_names(space))   # Vector{(θ, value, violations)}
 strategy = OptimizationStrategy(KrigingModel, phases;
                                 checkpoint = "run2.csv",    # ← write to a new file
                                 warm_start = rows)

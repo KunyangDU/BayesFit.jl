@@ -8,7 +8,7 @@ makedocs(
     # the local checkout has no git remote: disable remote source links instead of failing
     remotes = nothing,
     checkdocs = :exports,
-    warnonly = true,
+    warnonly = false,
 )
 
 # 发布文档时再取消注释并填上真实仓库地址

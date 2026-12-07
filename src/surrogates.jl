@@ -62,6 +62,10 @@ function fit_surrogate(::Type{KrigingModel}, X::Vector{Vector{Float64}},
     p::Union{Real,AbstractVector{<:Real}}=2.0,
     theta::Union{Nothing,Real,AbstractVector{<:Real}}=nothing,
     optimize_theta::Union{Nothing,Bool}=nothing)
+    length(X) >= 2 ||
+        throw(ArgumentError("fit_surrogate(KrigingModel): at least two observations are required"))
+    length(X) == length(y) ||
+        throw(ArgumentError("fit_surrogate(KrigingModel): X and y differ in length"))
     d = length(X[1])
     pv = p isa Real ? fill(float(p), d) : collect(Float64, p)
     length(pv) == d || throw(ArgumentError("fit_surrogate(KrigingModel): p must have length $d"))
