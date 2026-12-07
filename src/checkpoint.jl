@@ -140,12 +140,16 @@ function _migrate_checkpoint!(path::AbstractString)
     header = split(lines[1], ',')
     _layout(header)[1] && return nothing
     body = [line for line in lines[2:end] if !isempty(strip(line))]
-    open(path, "w") do io
+    # write a sibling file and rename it over the original: an interrupted migration
+    # leaves the checkpoint untouched
+    tmp = path * ".migrating"
+    open(tmp, "w") do io
         println(io, join(vcat(String.(header), "constraints"), ","))
         for line in body
             println(io, line, ",")
         end
     end
+    mv(tmp, path; force=true)
     return nothing
 end
 

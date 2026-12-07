@@ -109,6 +109,87 @@
         @test resume(old; with_constraints=true)[1][3] == Float64[]
     end
 
+    # ── third review: matching, validation, checkpoints, refinement ──────
+    @testset "proposal matching is per coordinate" begin
+        # a narrow range must not be collapsed by a scale floor of 1
+        narrow = ParameterSpace(parameter(:x, 1.0e-12, 2.0e-12))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
+            initial_design=1, seed=4, verbose=false)
+        opt = BayesOptimizer(narrow, FunctionObjective(θ -> θ[1]^2), strategy)
+        ask!(opt)                                  # design point at u = 0.5 → 1.5e-12
+        tell!(opt, [1.0e-12], 0.0)                 # different point
+        @test length(opt.pending) == 1
+
+        # a changed fixed coordinate is not the proposal
+        space_f = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:c, 3.0))
+        strategy_f = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
+            initial_design=1, seed=4, verbose=false)
+        opt_f = BayesOptimizer(space_f, FunctionObjective(θ -> θ[1]^2), strategy_f)
+        proposal = ask!(opt_f)
+        tell!(opt_f, [proposal[1], 9.0], 0.0)      # wrong fixed value
+        @test length(opt_f.pending) == 1
+    end
+
+    @testset "hand-built results are validated" begin
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
+            initial_design=1, seed=6, verbose=false)
+        opt = BayesOptimizer(space2, FunctionObjective(quadratic), strategy)
+        res = run_batched!(opt; batch=2,
+            evaluator=pts -> [EvaluationResult(NaN, :ok, nothing) for _ in pts])
+        @test all(o -> o.status === :invalid, observations(res))
+        @test res.best === nothing
+
+        # a constraint vector that does not cover every expensive constraint is "unknown"
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        constraints = [ExpensiveConstraint(:a, θ -> θ[1] - 0.5),
+                       ExpensiveConstraint(:b, θ -> θ[1] - 0.9)]
+        objective = FunctionObjective(θ -> θ[1]; expensive=constraints)
+        strategy1 = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
+            initial_design=1, seed=6, verbose=false)
+        opt1 = BayesOptimizer(space1, objective, strategy1)
+        tell!(opt1, [0.2], 0.2; constraints=[-0.3])          # only one of two
+        @test isempty(observations(opt1)[1].constraints)
+        tell!(opt1, [0.4], 0.4; constraints=[-0.1, -0.5])
+        @test observations(opt1)[2].constraints == [-0.1, -0.5]
+        @test best(opt1).theta[1] ≈ 0.4
+    end
+
+    @testset "checkpoint belongs to one search space" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.csv")
+        space_xy = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:y, 0.0, 1.0))
+        space_yx = ParameterSpace(parameter(:y, 0.0, 1.0), parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
+            initial_design=1, seed=1, verbose=false, checkpoint=path)
+        BayesOptimizer(space_xy, FunctionObjective(θ -> θ[1]^2), strategy)
+        @test_throws ArgumentError BayesOptimizer(space_yx,
+            FunctionObjective(θ -> θ[1]^2), strategy)
+    end
+
+    @testset "local refinement respects the seen set" begin
+        discrete = ParameterSpace(integer_parameter(:n, 1, 3))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
+            initial_design=1, seed=1, verbose=false)
+        opt = BayesOptimizer(discrete, FunctionObjective(θ -> float(θ[1])), strategy)
+        X = [[0.0], [1.0]]
+        surrogate = fit_surrogate(KrigingModel, X, [1.0, 3.0])
+        seen = Set(BayesFit._search_key(discrete, [0.0]))     # n = 1 already known
+        empty_pts = Vector{Vector{Float64}}()
+        @test BayesFit._acquisition_at(opt, surrogate, ExpectedImprovement(), [0.0], X,
+            empty_pts, 1.0, 1.0, 1.0, nothing, seen) == -Inf
+    end
+
+    @testset "on_wave receives the raw evaluator values" begin
+        seen_values = Any[]
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
+            initial_design=1, seed=1, verbose=false)
+        opt = BayesOptimizer(space2, FunctionObjective(quadratic), strategy)
+        run_batched!(opt; batch=2,
+            evaluator=pts -> [quadratic(θ) for θ in pts],
+            on_wave=(o, w, pts, vals) -> push!(seen_values, vals))
+        @test all(v -> v isa Vector{Float64}, seen_values)
+    end
+
     # ── second review: batch recovery in a non-unit range ────────────────
     @testset "batch recovery" begin
         space_r = ParameterSpace(parameter(:x, 10.0, 20.0))

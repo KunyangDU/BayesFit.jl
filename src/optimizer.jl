@@ -61,6 +61,13 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
                 println(io, _checkpoint_header(space))
             end
         else
+            # refuse to touch a checkpoint that belongs to a different parameter space:
+            # appending would silently reorder the columns
+            existing = checkpoint_names(path)
+            expected = String.(string.(parameter_names(space)))
+            existing == expected || throw(ArgumentError(
+                "BayesFit: checkpoint $path has columns $existing but the search space " *
+                "has $expected; use a different file for this optimization"))
             _migrate_checkpoint!(path)      # old files get the constraints column
         end
     end
@@ -260,7 +267,7 @@ function _propose_one!(opt::BayesOptimizer, acquisition::AbstractAcquisition,
         u0 = feasible_pool[order[k]]
         neg = x -> begin
             v = _acquisition_at(opt, surrogate, acquisition, x, evaluated, proposed,
-                fmin, sigma_ref, dmin_ref, constraint_models)
+                fmin, sigma_ref, dmin_ref, constraint_models, seen)
             return isfinite(v) ? -v : 1.0e12
         end
         u, v = _minimize(neg, copy(u0); tolerance=1.0e-4, max_iterations=200)
@@ -315,7 +322,7 @@ spacing rules. Returns `-Inf` for points that must not be proposed.
 function _acquisition_at(opt::BayesOptimizer, surrogate, acquisition::AbstractAcquisition,
     u::Vector{Float64}, evaluated::Vector{Vector{Float64}},
     proposed::Vector{Vector{Float64}}, fmin::Float64, σref::Float64, dref::Float64,
-    constraint_models=nothing)
+    constraint_models=nothing, seen::Set=Set{Any}())
     uc = clamp.(u, 0.0, 1.0)
     is_feasible(opt.objective, from_unit(opt.space, uc)) || return -Inf
     tol = opt.strategy.dedup_tolerance
@@ -325,6 +332,7 @@ function _acquisition_at(opt::BayesOptimizer, surrogate, acquisition::AbstractAc
     if any(x -> sqrt(sum(abs2, uc .- x)) <= opt.strategy.batch_min_distance, proposed)
         return -Inf
     end
+    _search_key(opt.space, uc) in seen && return -Inf
     μ, σ = predict(surrogate, uc)
     dmin = isempty(evaluated) ? 1.0 :
            minimum(sqrt(sum(abs2, uc .- x)) for x in evaluated)
@@ -349,15 +357,32 @@ function _search_key(space::ParameterSpace, u::Vector{Float64})
     return Tuple(parts)
 end
 
-"Relative distance between two parameter vectors, restricted to the searched coordinates."
-function _search_distance(space::ParameterSpace, a::AbstractVector, b::AbstractVector)
-    d = 0.0
-    for i in space.free_indices
-        scale = max(1.0, abs(a[i]), abs(b[i]))
-        δ = (a[i] - b[i]) / scale
-        d += δ * δ
+"""
+    _matches_proposal(space, u, θ) -> Bool
+
+Whether the returned parameters `θ` are the ones encoded by the unit-cube proposal `u`.
+Continuous coordinates are compared in normalized units (so a range such as
+`[1e-12, 2e-12]` is not collapsed by a scale floor of 1), integer/categorical ones by
+their decoded value, and fixed/derived ones must equal the proposal's value — a caller
+that changed a fixed parameter did not evaluate the proposal.
+"""
+function _matches_proposal(space::ParameterSpace, u::Vector{Float64}, θ::AbstractVector)
+    length(θ) == length(space.parameters) || return false
+    for (k, i) in enumerate(space.free_indices)
+        p = space.parameters[i]
+        if p isa FreeParameter
+            abs(to_unit(p, θ[i]) - u[k]) <= 1.0e-9 || return false
+        else
+            θ[i] == from_unit(p, u[k]) || return false
+        end
     end
-    return sqrt(d)
+    expected = from_unit(space, u)
+    for i in eachindex(expected)
+        i in space.free_indices && continue
+        scale = max(1.0, abs(expected[i]))
+        abs(θ[i] - expected[i]) / scale <= 1.0e-9 || return false
+    end
+    return true
 end
 
 """
@@ -488,29 +513,34 @@ end
 Record the outcome of evaluating `θ`.
 """
 function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::EvaluationResult)
+    # a hand-built EvaluationResult may be inconsistent: a successful status must carry a
+    # finite value, and a constraint vector only counts when it covers every expensive
+    # constraint (otherwise feasibility is unknown, not partially known)
+    status = result.status
+    if status === :ok && !isfinite(result.value)
+        status = :invalid
+    end
+    n_constraints = length(expensive_constraints(opt.objective))
+    violations = length(result.constraints) == n_constraints ?
+                 collect(Float64, result.constraints) : Float64[]
     uθ = to_unit(opt.space, θ)
     if isempty(opt.pending)
         u = uθ
     else
         # an asynchronous worker may return a point that was never proposed (or return
-        # out of order): only consume a pending proposal when the *searched* coordinates
-        # match. Fixed/derived parameters are ignored (a fixed 1e12 would swamp the
-        # tolerance) and integer/categorical ones are compared by decoded value.
-        decoded = [from_unit(opt.space, p) for p in opt.pending]
-        distances = [_search_distance(opt.space, q, θ) for q in decoded]
-        i = argmin(distances)
-        if distances[i] <= 1.0e-9
-            u = opt.pending[i]
-            deleteat!(opt.pending, i)
-        else
+        # out of order): only consume a pending proposal when it really is that point
+        match = findfirst(p -> _matches_proposal(opt.space, p, θ), opt.pending)
+        if match === nothing
             u = uθ
+        else
+            u = opt.pending[match]
+            deleteat!(opt.pending, match)
         end
     end
     elapsed = time() - opt.started_at
     observation = Observation(length(opt.observations) + 1, current_phase(opt), copy(u),
-        float.(θ), result.value, result.status,
-        opt.strategy.keep_outputs ? result.output : nothing,
-        collect(Float64, result.constraints))
+        float.(θ), result.value, status,
+        opt.strategy.keep_outputs ? result.output : nothing, violations)
     push!(opt.observations, observation)
 
     if opt.strategy.checkpoint !== nothing
@@ -564,21 +594,6 @@ function run!(opt::BayesOptimizer)
     return result(opt)
 end
 
-"""
-    run_batched!(optimizer; batch = 4, evaluator, on_wave = nothing) -> OptimizationResult
-
-Drive the optimizer in batches, for a site where several evaluations can run at the same
-time (a cluster allocation, a job array, a pool of workers).
-
-`evaluator(θs::Vector{Vector{Float64}}) -> Vector{Float64}` must evaluate the batch and
-return one number per point, in the same order. How that happens — `pmap`, `srun`, a
-handful of subprocesses, a job-array submission plus a poll — is entirely up to the
-caller, which keeps the scheduler out of the library.
-
-`on_wave(optimizer, wave, θs, values)` is an optional callback after each batch.
-Failed evaluations should come back as `NaN` (recorded as invalid) or throw from inside
-the evaluator if the whole batch failed.
-"""
 function _batch_result(v)
     if v isa EvaluationResult
         return v
@@ -602,9 +617,13 @@ end
     run_batched!(optimizer; batch = 4, evaluator, on_wave = nothing)
 
 Evaluate one wave of provisions at a time. `evaluator(points)` must return one value per
-point, where a value may be a `Real`, a `(value, constraint_violations)` tuple or an
-[`EvaluationResult`](@ref); `on_wave(optimizer, wave, points, results)` is called after the
-wave has been recorded.
+point, in the same order; a value may be a `Real` (NaN means "invalid"), a
+`(value, constraint_violations)` tuple or an [`EvaluationResult`](@ref). How the batch is
+evaluated — `pmap`, `srun`, a job array — is up to the caller, which keeps the scheduler
+out of the library.
+
+`on_wave(optimizer, wave, points, values)` receives the **raw values** returned by the
+evaluator, after the wave has been recorded.
 
 If the evaluator throws or returns something malformed, the proposals of that wave are
 released and the error is rethrown, so the budget is not consumed by points that will
@@ -625,7 +644,7 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
             break
         end
         wave += 1
-        local results
+        local values, results          # declared here: try blocks have their own scope
         try
             values = evaluator(pts)
             length(values) == length(pts) || throw(DimensionMismatch(
@@ -640,7 +659,7 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
             opt.strategy.on_evaluate === nothing ||
                 opt.strategy.on_evaluate(opt, observation)
         end
-        on_wave === nothing || on_wave(opt, wave, pts, results)
+        on_wave === nothing || on_wave(opt, wave, pts, values)
         if opt.strategy.max_time !== nothing && time() - opt.started_at >= opt.strategy.max_time
             opt.stop_reason = :time
             break

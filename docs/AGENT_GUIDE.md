@@ -224,9 +224,13 @@ run_batched!(opt; batch=4, evaluator, on_wave)   -> OptimizationResult
 `local_refine=true` + `local_starts=k`：在候选池 top-k 附近对采集函数做局部模式搜索。
 维度 6+ 建议开（随机撒点覆盖不住）；2–3 维几乎无差别。
 
-**提案与回传的匹配**：`tell!` 按**解码后的物理坐标**在待评估队列里找对应提案；
-找不到（异步返回了没提议过的点）时，按实际 θ 记录，且不动待评估队列。整数/类别参数
-在解码后去重，所以同一组离散值不会被重复评估。
+**提案与回传的匹配**：`tell!` 逐坐标核对：连续参数比较**归一化坐标**（窄区间不会被
+"尺度下限 1" 合并），整数/类别比较解码值，固定/派生值必须与提案一致（改了固定值就
+不是同一个点）。匹配不上时按实际 θ 记录，不动待评估队列。整数/类别参数在解码后去重，
+所以同一组离散值不会被重复评估（候选池和局部精修用同一套去重规则）。
+
+**回传校验**：手工构造的 `EvaluationResult` 也会被规范化 —— `:ok` 但数值非有限 → 记为
+`:invalid`；约束向量长度与昂贵约束数不符 → 记为"未知"（空向量），不会被当成可行。
 
 ### 3.7 便捷入口
 
@@ -245,7 +249,7 @@ fit(space, forward, responses;
 res = fit(...)
 best_parameters(res) / best_value(res) / observations(res)
 res.stop_reason        # :budget / :time / :exhausted（离散空间被评估完）
-# run_batched! 的 on_wave(opt, wave, pts, results) 收到的是 EvaluationResult 向量
+# run_batched! 的 on_wave(opt, wave, pts, values) 收到 evaluator 的**原始返回值**
 res.n_evaluations / res.n_failed / res.n_invalid / res.n_rejected
 history_table(res)     # 打印
 write_history(res, "h.csv")
