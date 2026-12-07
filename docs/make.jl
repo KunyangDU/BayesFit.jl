@@ -5,6 +5,9 @@ makedocs(
     sitename = "BayesFit",
     modules = [BayesFit],
     pages = ["Home" => "index.md"],
+    # the local checkout has no git remote: disable remote source links instead of failing
+    remotes = nothing,
+    checkdocs = :exports,
     warnonly = true,
 )
 
