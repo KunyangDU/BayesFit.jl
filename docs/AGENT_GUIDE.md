@@ -1,0 +1,345 @@
+# BayesFit.jl — 使用说明（面向 agent）
+
+本文件写给"要调用这个库去完成一次拟合"的 agent。目标是：读完能立刻动手，
+并且知道哪些做法会静默出错。
+
+- 库代码：`src/`（11 个文件，无物理、无调度器依赖）
+- 测试：`test/`（214 个断言）
+- 典型用例：昂贵（分钟~小时/次）、低维（2–6 维）、无梯度、基本确定性的黑箱优化
+
+---
+
+## 0. 先判断该不该用
+
+| 你的问题 | 是否适用 |
+| --- | --- |
+| 每次评估 10 s 以上，只能跑几十~几百次 | ✅ 适用 |
+| 2–8 个连续参数，有物理边界 | ✅ 适用 |
+| 目标无梯度、可能有求解器噪声 | ✅ 适用（配 `validity`） |
+| 参数 > 15 维 | ⚠️ 不理想（GP 退化，考虑分批/降维） |
+| 单次评估 < 1 s，可以跑上万次 | ❌ 用网格/随机搜索 |
+| 目标不可导但可以拿梯度（AD） | ❌ 用局部优化 |
+| 需要多目标 Pareto | ❌ 未实现 |
+| 需要多保真 | ❌ 未实现（用两阶段 + `warm_start` 近似） |
+
+---
+
+## 1. 原理（够用即可）
+
+贝叶斯优化 = **用便宜的概率模型替代昂贵函数，按"信息价值"选下一个点**。
+
+1. 把物理参数映射到单位立方 `u ∈ [0,1]^d`（`ParameterSpace`）；单位立方让核函数长度
+   尺度与物理量纲无关。
+2. 在单位立方上用已观测点拟合**高斯过程** `(μ(u), σ(u))`（`KrigingModel` 或
+   `GaussianProcessModel`）。
+3. 在候选池（默认 4096 点）上算**采集函数**（EI / EI-plus / UCB / PI），取最大者；
+   采集函数用 `σ` 平衡"开发（μ 低）"和"探索（σ 大）"。
+4. 评估该点（一次昂贵正演），记入历史，回到 2。
+5. 预算按 `Phase` 分段：先探索（EI-plus 大探索比例），后收敛（EI-plus 小比例），
+   最后纯 EI。批量模式用 **constant liar**：选中的点以虚拟值加入模型再选下一个。
+
+失败与约束的处理是两套独立机制，**不要混用**：
+
+- `FeasibilityConstraint`：只看 `θ`，评估前过滤候选，**不花评估**；
+- `ValidityConstraint`：看评估**输出**（截断误差、收敛标志），不合格的点标 `:invalid`
+  且不进 GP，但那次评估已经花掉。
+
+---
+
+## 2. `src/` 结构
+
+| 文件 | 内容 | 什么时候需要改 |
+| --- | --- | --- |
+| `BayesFit.jl` | 模块入口、`include`、`export` | 加新文件/导出 |
+| `parameters.jl` | `AbstractParameter`、`FreeParameter`、`FixedParameter`、`ParameterSpace`、`to_unit/from_unit` | 加整型/类别参数 |
+| `utils.jl` | 正态分布、线性插值、LHS、候选池 | 加采样策略 |
+| `surrogates.jl` | `GaussianProcessModel`（自研 Matérn-5/2）、`KrigingModel`（Surrogates 封装）、`fit_surrogate`、`predict` | 加代理模型 |
+| `acquisitions.jl` | `PoolContext`、EI / EI-plus / UCB / PI、`score` | 加采集函数 |
+| `responses.jl` | `CurveResponse` / `ScalarResponse`、`predictions` | 加数据类型（如二维 map） |
+| `losses.jl` | `QuadraticLoss`、`loss`、`residuals` | 加损失（χ²、Huber…） |
+| `constraints.jl` | `FeasibilityConstraint` / `ValidityConstraint`、`satisfied` | 加约束类型 |
+| `objectives.jl` | `FunctionObjective` / `ResponseObjective`、`evaluate` | 加目标种类 |
+| `optimizer.jl` | `Phase`、`OptimizationStrategy`、`BayesOptimizer`、`ask!/tell!/run!/run_batched!`、`optimize`、`fit` | 加调度策略 |
+| `results.jl` | `OptimizationResult`、访问器、CSV 输出、`residuals` | 加报告 |
+| `checkpoint.jl` | `Checkpoint`、`read_checkpoint`、`resume` | 改文件格式 |
+
+依赖方向：`parameters → utils → surrogates/acquisitions/responses/losses/constraints →
+objectives → optimizer → results/checkpoint`。**物理代码永远不进这里。**
+
+---
+
+## 3. 接口速查
+
+### 3.1 参数空间
+
+```julia
+parameter(:J, 0.6, 1.4)                  # 自由参数
+parameter(:D, 32, 256; scale=:log)       # 对数坐标（要求 lower > 0）
+parameter(:Hz, 0.2)                      # 固定参数：lower == upper
+
+space = ParameterSpace(parameter(:J, 0.6, 1.4), parameter(:Δ, 0.4, 1.2), parameter(:Hz, 0.2))
+dimension(space)          # 2（自由参数个数）
+parameter_names(space)    # [:J, :Δ, :Hz]
+bounds(space)             # ([0.6, 0.4], [1.4, 1.2])
+to_unit(space, θ) / from_unit(space, u)   # 物理 ↔ 单位立方（固定量自动填充）
+```
+
+**要点**：传给目标和正演的 `θ` 是**完整向量（含固定参数）**，顺序 = 声明顺序。
+
+### 3.2 响应（目标数据）
+
+```julia
+CurveResponse(name::Symbol, x, y; weight=1.0, style=:relative, sense=:equal,
+              sigma=nothing, covariance=nothing, extract=nothing)
+ScalarResponse(name::Symbol, y; weight=1.0, style=:relative, sense=:equal,
+               sigma=nothing, extract=nothing)
+```
+
+| 关键字 | 取值 | 含义 |
+| --- | --- | --- |
+| `style` | `:relative` / `:absolute` / `:sigma` | 除以 `|y|` / `max|y|` / 逐点误差棒 |
+| `sense` | `:equal` / `:upper` / `:lower` | 等式拟合 / 上界 / 下界（越界才罚） |
+| `sigma` / `covariance` | 向量 / n×n 矩阵 | 误差棒 / 相关误差（Mahalanobis），二者互斥 |
+| `extract` | 函数 | 先变换再比较：曲线 `out -> (x, y)`，标量 `out -> Float64` |
+
+派生量（积分、峰位、比值）不需要预处理，用 `extract` 现算：
+
+```julia
+ScalarResponse(:intC, 3.2; extract = o -> sum(diff(o.x) .* (o.C[1:end-1] .+ o.C[2:end])) / 2)
+```
+
+### 3.3 损失
+
+```julia
+QuadraticLoss(:log10; floor = 1e-300)            # 第一个位置参数：:log10 或 :native
+loss(l, responses, predictions)                  # 一般不用手调
+residuals(l, response, prediction)               # 逐点残差（诊断用）
+```
+
+总损失 = `Σ wᵢ·(1/Nᵢ)Σ rᵢⱼ² / Σ wᵢ`，**每条目标先内部平均**，所以 100 点曲线不会
+淹没 1 个标量。
+
+### 3.4 约束
+
+```julia
+FeasibilityConstraint(:name, θ -> Bool 或 ≤0 的实数)     # 评估前，零成本
+ValidityConstraint(:name, out -> Bool 或 ≤0 的实数)      # 评估后，看输出
+```
+
+### 3.5 目标
+
+```julia
+FunctionObjective(f; failure_value=1e6, feasible=[])
+ResponseObjective(forward, responses, loss_function;
+                  feasible=[], validity=[], interpolation=:exact, failure_value=1e6)
+```
+
+`interpolation`：`:exact`（网格必须一致）、`:forward`（正演插到参考网格）、
+`:reference`（不动，调用方对齐）。
+
+### 3.6 策略与优化器
+
+```julia
+Phase(acquisition, budget)
+OptimizationStrategy(surrogate, phases;
+    initial_design=8, seed=1, pool_size=4096, checkpoint=nothing,
+    verbose=true, keep_outputs=false, warm_start=[],
+    surrogate_options=NamedTuple(), dedup_tolerance=1e-8, batch_min_distance=0.05,
+    max_time=nothing, on_evaluate=nothing)
+
+BayesOptimizer(space, objective, strategy)
+ask!(opt)            -> Vector{Float64}          # 单点
+ask!(opt, n)         -> Vector{Vector{Float64}}  # 批量（constant liar）
+tell!(opt, θ, result::EvaluationResult)          # 或 tell!(opt, θ, value::Real)
+run!(opt)            -> OptimizationResult       # 顺序跑完
+run_batched!(opt; batch=4, evaluator, on_wave)   -> OptimizationResult
+```
+
+采集函数（位置参数，均有默认值）：`ExpectedImprovement()`（可传 `xi`）、
+`ExpectedImprovementPlus()`（可传探索比例）、`UpperConfidenceBound()`（可传 κ）、
+`ProbabilityOfImprovement()`（可传阈值）。
+
+### 3.7 便捷入口
+
+```julia
+optimize(space, objective, strategy; rng=nothing) -> OptimizationResult
+fit(space, forward, responses;
+    loss_function=QuadraticLoss(:log10),
+    strategy=<默认 3 阶段 4/4/4，initial_design=8>,
+    feasible=[], validity=[], interpolation=:exact, failure_value=1e6)
+```
+
+### 3.8 结果与断点
+
+```julia
+res = fit(...)
+best_parameters(res) / best_value(res) / observations(res)
+res.stop_reason        # :budget 或 :time
+res.n_evaluations / res.n_failed / res.n_invalid / res.n_rejected
+history_table(res)     # 打印
+write_history(res, "h.csv")
+rows = residuals(res, ResponseObjective(forward, responses, loss))
+write_residuals("r.csv", rows)          # 需要 strategy.keep_outputs=true，否则会再跑一次正演
+
+# 断点
+cp = read_checkpoint("checkpoint.csv")       # Checkpoint（names/theta/value/status）
+rows = resume("checkpoint.csv"; names=parameter_names(space))   # Vector{(θ, value)}
+strategy = OptimizationStrategy(...; warm_start=rows, checkpoint="new.csv")
+```
+
+---
+
+## 4. 四种使用模板
+
+### A. 标量黑箱
+
+```julia
+using BayesFit
+space = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:y, 0.0, 1.0))
+strategy = OptimizationStrategy(KrigingModel,
+    [Phase(ExpectedImprovementPlus(0.5), 8), Phase(ExpectedImprovement(0.0), 6)];
+    initial_design=6, seed=1, checkpoint="runs/a.csv")
+res = optimize(space, FunctionObjective(θ -> (θ[1]-0.3)^2 + (θ[2]-0.7)^2), strategy)
+best_parameters(res)
+```
+
+### B. 模型-数据拟合（最常用）
+
+```julia
+space = ParameterSpace(parameter(:J, 0.6, 1.4), parameter(:Δ, 0.4, 1.2), parameter(:Hz, 0.2))
+
+responses = [CurveResponse(:E, betas, E_ref), CurveResponse(:F, betas, F_ref)]
+
+forward = θ -> begin                          # 返回命名曲线，T 可选
+    r = my_solver(θ; betas = betas)
+    (x = betas, E = r.E, F = r.F)
+end
+
+strategy = OptimizationStrategy(KrigingModel,
+    [Phase(ExpectedImprovementPlus(0.5), 4),
+     Phase(ExpectedImprovementPlus(0.1), 4),
+     Phase(ExpectedImprovement(0.0), 4)];
+    initial_design=6, seed=1, checkpoint="runs/fit.csv", max_time=20*3600)
+
+res = fit(space, forward, responses; strategy=strategy)
+best_parameters(res), best_value(res)
+```
+
+### C. 批量 / 集群（一次评估占满一个节点）
+
+```julia
+opt = BayesOptimizer(space, objective, strategy)
+res = run_batched!(opt; batch = 4,
+    evaluator = θs -> my_parallel_eval(θs),      # Vector{Float64}，同序；失败给 NaN
+    on_wave = (o, w, pts, vals) -> @info "wave" w best(o))
+```
+
+`evaluator` 是唯一扩展点：`pmap`、`srun`、`sbatch --wait`、远程 RPC 都可以。库不知道
+调度器的存在。
+
+### D. 手动 ask/tell（异步、需要自己管队列）
+
+```julia
+opt = BayesOptimizer(space, objective, strategy)
+while length(observations(opt)) < total_budget(strategy)
+    pts = ask!(opt, 2)                     # 提议 2 个
+    vals = evaluate_elsewhere(pts)         # 任意顺序、任意延迟
+    for (θ, v) in zip(pts, vals)
+        tell!(opt, θ, v)                   # NaN → :invalid
+    end
+end
+```
+
+---
+
+## 5. 推荐项目结构
+
+```
+myproject/
+├── Project.toml        # 环境：BayesFit + 物理依赖（Pkg.develop 库路径）
+├── forward.jl          # 物理：正演 + 数据读取 + 单点损失（worker 也用它）
+├── fit.jl              # 主拟合脚本：参数空间/响应/策略/约束 + 调 fit
+├── submit.sh           # 提交（本地/集群）
+└── analyze.jl          # 分析：读 runs/*.csv 出图、写结论
+```
+
+**契约**：`θ` 的布局由正演声明，主脚本断言一致，防止参数错位。
+
+```julia
+# forward.jl
+const PARAMETER_NAMES = (:J, :Δ, :Hz)
+function forward(θ)
+    length(θ) == 3 || throw(ArgumentError("forward 期望 $PARAMETER_NAMES"))
+    J, Δ, Hz = θ
+    ...
+end
+
+# fit.jl
+include("forward.jl")
+space = ParameterSpace(parameter(:J, 0.6, 1.4), parameter(:Δ, 0.4, 1.2), parameter(:Hz, 0.2))
+@assert Tuple(parameter_names(space)) == PARAMETER_NAMES
+```
+
+分文件的判据：**正演会不会被主脚本以外的东西调用**（集群 worker、画图、交叉验证）。
+会 → 独立文件；不会 → 并进主脚本。
+
+---
+
+## 6. 动手前的检查清单（5 分钟，省几小时）
+
+1. **网格与单位一致**：`forward(θ_true).x ≈ 数据网格`；注意温度/β 的约定（我们踩过
+   benchmark 的 β 标签是物理 β 一半的坑）。
+2. **真值点损失**：在已知最优点算一次损失，应显著低于随机点。若两者同量级 →
+   数据/正演不匹配，别继续烧评估。
+3. **确定性**：同一 `θ` 跑两次结果一致（否则 GP 会被噪声带偏，要用 `validity`/重复评估）。
+4. **单点耗时 + 线程扩展**：1/8/16/32 线程各测一次，决定每节点能并发几个点。
+5. **可行域**：有 `FeasibilityConstraint` 时先确认 `ask!` 能采到可行点，否则重参数化。
+
+---
+
+## 7. 常见错误与诊断
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 损失恒为 0 / 参数不动 | 目标 `y=0` + `style=:relative`（尺度为 0 被跳过） | 改 `:absolute` 或给 `sigma` |
+| `grids differ` 报错 | 正演网格 ≠ 参考网格 | `interpolation=:forward` |
+| `no feasible candidate found` | 可行域太窄 | **重参数化**（如 `Γ = K·tanh(t)`），不要靠过滤 |
+| `budget exhausted (counting pending proposals)` | 预算 = 总次数，pending 也占坑 | 先 `tell!` 再 `ask!` |
+| 批量模式里不可行点被当好点 | `validity` 只在 `evaluate()` 路径生效 | **evaluator 里返回 `NaN`** |
+| 损失突然到 -300 | `log10` 地板（数据可精确复现） | 用 `:native`，或加噪声 |
+| 优化器一直探索不收敛 | `ExpectedImprovementPlus` 的 `exploration` 太大 | 降到 0.1，或加一个纯 `ExpectedImprovement` 阶段 |
+| 拟合面有折角/不光滑 | Kriging 默认 `p=2`（无限光滑） | `surrogate_options=(p=1.0,)` |
+| 结果随 `seed` 差很多 | 预算太小 / 目标多峰 | 加大 `initial_design`，或跑 2–3 个种子取最优 |
+| 维度 8+ 后明显退化 | 候选池随机撒点在高维无效 | 减少维度（绑定/固定参数）或分批 |
+
+---
+
+## 8. 扩展点（加新东西的正确位置）
+
+```julia
+# 新采集函数
+struct MyAcquisition <: BayesFit.AbstractAcquisition; α::Float64; end
+BayesFit.score(a::MyAcquisition, μ, σ, ctx::PoolContext) = ...
+
+# 新代理模型
+struct MySurrogate <: BayesFit.AbstractSurrogateModel; ...; end
+BayesFit.fit_surrogate(::Type{MySurrogate}, X, y; rng, kwargs...) = ...
+BayesFit.predict(m::MySurrogate, x) = (μ, σ)
+
+# 新损失
+struct HuberLoss <: BayesFit.AbstractLoss; δ::Float64; end
+BayesFit.loss(l::HuberLoss, responses, predictions) = ...
+
+# 新约束（一般不需要：谓词已经够用）
+```
+
+---
+
+## 9. 不要做的事
+
+1. **不要把物理写进库**：`src/` 里不出现任何 Hamiltonian、单位换算、文件格式。
+2. **不要绕过 `tell!` 改 `observations`**：记账、checkpoint、缓存都在 `tell!` 里。
+3. **不要把 GP 的 `σ` 当参数误差棒**：它只表示"这一带采样密不密"。
+4. **不要在批量模式下依赖 `ResponseObjective.validity`**：走 `evaluate()` 才生效。
+5. **不要用惩罚项代替硬约束**：可行域小时惩罚面是平的（GP 学不到方向），用重参数化或过滤。
+6. **不要指望批量越大越好**：`batch > 8` 时 BO 接近随机搜索；1 小时/次的评估用 `batch=4` 比较稳。

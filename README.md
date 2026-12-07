@@ -21,6 +21,10 @@ Pkg.develop(path="/Users/dukunyang/本地资料/TNAlgo/projects/BayesFit.jl")
 using BayesFit
 ```
 
+> **Agent-facing guide:** [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) — interfaces,
+> four usage patterns, recommended project layout, pre-flight checks and failure modes.
+> Repository conventions for contributors: [`AGENTS.md`](AGENTS.md).
+
 ## Quick start — a scalar oracle
 
 ```julia

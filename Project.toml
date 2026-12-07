@@ -1,9 +1,10 @@
 name = "BayesFit"
-uuid = "0170407D-7F82-43BF-87FA-CB9C36ABD487"
+uuid = "0170407d-7f82-43bf-87fa-cb9c36abd487"
 authors = ["ducron <dukunyang2003@gmail.com>"]
 version = "0.1.0"
 
 [deps]
+JLD2 = "033835bb-8acc-5ee8-8aae-3f567f8a3819"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
@@ -11,6 +12,7 @@ Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 Surrogates = "6fc51010-71bc-11e9-0e15-a3fcc6593c49"
 
 [compat]
+JLD2 = "0.6.7"
 Surrogates = "8"
 julia = "1.9"
 
