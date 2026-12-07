@@ -53,6 +53,7 @@ mutable struct BayesOptimizer{S<:AbstractSurrogateModel}
     # points and raw values) so a retry re-writes the checkpoint without re-evaluating and
     # still fires the notifications
     uncommitted::Any
+    wave::Int
     started_at::Float64
     stop_reason::Symbol
 end
@@ -90,12 +91,15 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
             "has $expected; use a different file for this optimization"))
         _migrate_checkpoint!(path)      # old files get the constraints column
         cp = read_checkpoint(path)
-        isempty(cp.iteration) || (next_iteration = maximum(cp.iteration) + 1)
+        # the two counters are independent after a migration: a fresh observation must be
+        # numbered above both the recorded iterations and the assigned record ids
+        next_iteration = max(maximum(cp.iteration; init = 0),
+                             maximum(cp.obs_id; init = 0)) + 1
     end
 
     opt = BayesOptimizer{S}(space, objective, strategy, rng, Observation[],
         0, Vector{Vector{Float64}}(), 0,
-        Tuple{Vector{Float64},Vector{Float64},Int}[], next_iteration, nothing,
+        Tuple{Vector{Float64},Vector{Float64},Int}[], next_iteration, nothing, 0,
         time(), :budget)
 
     # injected history: reuse known evaluations, and record them so that a later
@@ -611,9 +615,12 @@ function _prepare_observation(opt::BayesOptimizer, θ::AbstractVector{<:Real},
     end
     matched = index === nothing ? nothing : opt.pending[index]
     u = matched === nothing ? uθ : matched[1]
-    phase = matched === nothing ? current_phase(opt) : matched[3]
     key = _search_key(opt.space, u)
     existing = findfirst(o -> _search_key(opt.space, o.u) == key, opt.observations)
+    # the phase that chose the point: the proposal's, or the original observation's when
+    # this is a correction, or the current phase for a point imported from outside
+    phase = matched !== nothing ? matched[3] :
+            existing !== nothing ? opt.observations[existing].phase : current_phase(opt)
     iteration = if existing === nothing
         # allocate now: a wave prepares several observations before any is applied, and
         # they all need distinct ids (the checkpoint groups corrections by id)
@@ -748,7 +755,6 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
     opt.started_at = time()
     opt.stop_reason = :budget
     total = total_budget(opt.strategy)
-    wave = 0
     while length(opt.observations) + length(opt.pending) < total
         before = length(opt.pending)
         pts = ask!(opt, min(batch, total - length(opt.observations) - length(opt.pending)))
@@ -756,7 +762,8 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
             opt.stop_reason = :exhausted
             break
         end
-        wave += 1
+        opt.wave += 1
+        wave = opt.wave
         local values, prepared         # declared here: try blocks have their own scope
         try
             values = evaluator(pts)
@@ -771,9 +778,8 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
         # stage the wave, commit the checkpoint once, then apply; a write failure keeps
         # the staged results and their proposals so the retry does not re-evaluate
         opt.uncommitted = (prepared = prepared, wave = wave, pts = pts, values = values)
-        _flush_uncommitted!(opt, on_wave)
+        _flush_uncommitted!(opt, on_wave)     # commits, applies and notifies once
         recorded = [p[1] for p in prepared]
-        on_wave === nothing || on_wave(opt, wave, pts, values)
         if opt.strategy.max_time !== nothing && time() - opt.started_at >= opt.strategy.max_time
             opt.stop_reason = :time
             break

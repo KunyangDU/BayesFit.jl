@@ -109,6 +109,78 @@
         @test resume(old; with_constraints=true)[1][3] == Float64[]
     end
 
+    # ── eighth review: migration ids, wave numbering, correction phase ───
+    @testset "migration keeps distinct old points" begin
+        for with_constraints in (false, true)
+            dir = mktempdir()
+            path = joinpath(dir, "old.csv")
+            open(path, "w") do io
+                if with_constraints
+                    println(io, "iteration,phase,x,value,status,elapsed,constraints")
+                    println(io, "1,0,0.2,0.1,ok,1.0,")
+                    println(io, "1,0,0.8,0.2,ok,2.0,")
+                else
+                    println(io, "iteration,phase,x,value,status,elapsed")
+                    println(io, "1,0,0.2,0.1,ok,1.0")
+                    println(io, "1,0,0.8,0.2,ok,2.0")
+                end
+            end
+            space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+            strategy = OptimizationStrategy(KrigingModel,
+                [Phase(ExpectedImprovement(0.0), 1)]; initial_design=1, seed=1,
+                verbose=false, checkpoint=path)
+            opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+            tell!(opt, [0.5], 0.25)                       # append a new observation
+            rows = resume(path; names=parameter_names(space1))
+            @test sort([r[1][1] for r in rows]) == [0.2, 0.5, 0.8]
+        end
+    end
+
+    @testset "one on_wave per wave, continuous numbering" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.csv")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 4)];
+            initial_design=2, seed=11, verbose=false, checkpoint=path)
+        evaluator = pts -> [θ[1]^2 for θ in pts]
+
+        waves = Int[]
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+        run_batched!(opt; batch=3, evaluator=evaluator,
+            on_wave=(o, w, pts, vals) -> push!(waves, w))
+        @test waves == [1, 2]
+
+        # after a failed first wave the numbering continues, and the retry notifies once
+        path2 = joinpath(dir, "cp2.csv")
+        strategy2 = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 4)];
+            initial_design=2, seed=11, verbose=false, checkpoint=path2)
+        opt2 = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy2)
+        waves2 = Int[]
+        rm(path2); mkdir(path2)
+        @test_throws Exception run_batched!(opt2; batch=3, evaluator=evaluator,
+            on_wave=(o, w, pts, vals) -> push!(waves2, w))
+        @test isempty(waves2)
+        rm(path2; force=true)
+        run_batched!(opt2; batch=3, evaluator=evaluator,
+            on_wave=(o, w, pts, vals) -> push!(waves2, w))
+        @test waves2 == [1, 2]
+    end
+
+    @testset "a correction keeps its original phase" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.csv")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
+            initial_design=1, seed=12, verbose=false, checkpoint=path)
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+        tell!(opt, [0.3], 0.09)                       # phase 0 (initial design)
+        @test observations(opt)[1].phase == 0
+        tell!(opt, [0.3], 0.16)                       # correction during phase 1
+        @test observations(opt)[1].phase == 0
+        cp = read_checkpoint(path)
+        @test cp.phase[end] == 0
+    end
+
     # ── seventh review: physical identity, old ids, callbacks, phases ────
     @testset "dedupe uses the physical point" begin
         # only two Float64 values exist in this interval

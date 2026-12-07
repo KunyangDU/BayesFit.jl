@@ -164,26 +164,38 @@ function _migrate_checkpoint!(path::AbstractString)
     lines = readlines(path)
     isempty(lines) && return nothing
     header = split(lines[1], ',')
-    has_constraints, has_ids, _ = _layout(header)
+    has_constraints, has_ids, last_param = _layout(header)
     (has_constraints && has_ids) && return nothing      # already current
-    add_constraints = !has_constraints
-    add_id = !has_ids
-    body = [strip(line) for line in lines[2:end] if !isempty(strip(line))]
 
-    # write a sibling file and rename it over the original: an interrupted migration
-    # leaves the checkpoint untouched
+    # assign a stable id per *exact physical point*: two rows that describe the same point
+    # are corrections and share an id, while rows that only reused an iteration number
+    # (possible in old files, e.g. after a restart on the same path) stay distinct
+    ids = Dict{Tuple,Int}()
+    next_id = 1
+    body = String[]
+    for line in lines[2:end]
+        isempty(strip(line)) && continue
+        parts = split(line, ',')
+        θ = tryparse.(Float64, strip.(parts[3:last_param]))
+        key = any(isnothing, θ) ? (:unparsable, length(body) + 1) : Tuple(θ)
+        id = get!(ids, key) do
+            v = next_id
+            next_id += 1
+            v
+        end
+        extra = String[]
+        has_constraints || push!(extra, "")
+        push!(extra, string(id))
+        push!(body, string(line, ",", join(extra, ",")))
+    end
+
+    header2 = join(vcat(String.(header),
+        has_constraints ? ["obs_id"] : ["constraints", "obs_id"]), ",")
     tmp = tempname(dirname(abspath(path)); cleanup=false)
     open(tmp, "w") do io
-        extra = String[]
-        add_constraints && push!(extra, "constraints")
-        add_id && push!(extra, "obs_id")
-        println(io, join(vcat(String.(header), extra), ","))
+        println(io, header2)
         for line in body
-            fields = String[""] # placeholder, replaced below
-            empty!(fields)
-            add_constraints && push!(fields, "")
-            add_id && push!(fields, String(strip(split(line, ',')[1])))
-            println(io, line, ",", join(fields, ","))
+            println(io, line)
         end
     end
     # Base.Filesystem.rename is the OS rename: it replaces the target atomically on POSIX.
