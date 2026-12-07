@@ -51,6 +51,25 @@ history_table(result)            # printed table
 write_history(result, "h.csv")   # CSV
 ```
 
+## Evaluating several points at a time
+
+A cluster usually gives you several nodes but one expensive evaluation saturates one of
+them, so the useful parallelism is *across points*. Ask for a batch instead of a point:
+
+```julia
+points = ask!(opt, 4)                 # 4 distinct, well-separated physical parameter vectors
+results = pmap(θ -> evaluate(opt.objective, θ), points)   # in parallel, any order
+for (θ, r) in zip(points, results)
+    tell!(opt, θ, r)                  # order does not matter
+end
+```
+
+Batch members are chosen greedily with a constant-liar rule (each selected point is added
+to the surrogate with the current best value) and kept `batch_min_distance` apart, so the
+batch covers distinct regions instead of four copies of the same maximum. Pending
+proposals count toward the budget, and `tell!` matches each result to its waiting
+proposal.
+
 ## Quick start — matching model output to reference data
 
 ```julia

@@ -85,6 +85,9 @@ evaluate
 
 ## Strategy and optimizer
 
+Batch proposals are available through `ask!(opt, n)`; see the `ask!` docstring below.
+
+
 ```@docs
 Phase
 OptimizationStrategy

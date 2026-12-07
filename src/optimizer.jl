@@ -32,6 +32,16 @@ How to spend the evaluation budget.
   * `initial_design` — number of space-filling points evaluated before the first phase.
   * `pool_size` — number of candidate points scored per iteration.
   * `checkpoint` — optional CSV path; one line is appended after every evaluation.
+  * `warm_start` — `(θ, value)` pairs injected as known observations (see
+    [`resume`](@ref)); they count toward the budget.
+  * `surrogate_options` — keyword arguments for the surrogate, e.g. `(p = 1.0,)` for
+    [`KrigingModel`](@ref).
+  * `dedup_tolerance` / `batch_min_distance` — spacing (unit cube) enforced against
+    already evaluated points / against the other members of a batch.
+  * `max_time` — soft wall-clock limit in seconds; sets `stop_reason = :time`.
+  * `on_evaluate` — callback `f(optimizer, observation)` invoked after every evaluation.
+  * `keep_outputs` — store the forward-model output of every evaluation in the
+    observations (used by [`residuals`](@ref)).
 """
 struct OptimizationStrategy{S<:AbstractSurrogateModel}
     surrogate::Type{S}
@@ -45,6 +55,7 @@ struct OptimizationStrategy{S<:AbstractSurrogateModel}
     warm_start::Vector{Tuple{Vector{Float64},Float64}}
     surrogate_options::NamedTuple
     dedup_tolerance::Float64
+    batch_min_distance::Float64
     max_time::Union{Nothing,Float64}
     on_evaluate::Union{Nothing,Function}
     function OptimizationStrategy(surrogate::Type{S}, phases::AbstractVector{Phase};
@@ -54,6 +65,7 @@ struct OptimizationStrategy{S<:AbstractSurrogateModel}
         warm_start::AbstractVector=Tuple{Vector{Float64},Float64}[],
         surrogate_options::NamedTuple=NamedTuple(),
         dedup_tolerance::Real=1.0e-8,
+        batch_min_distance::Real=0.05,
         max_time::Union{Nothing,Real}=nothing,
         on_evaluate::Union{Nothing,Function}=nothing) where {S<:AbstractSurrogateModel}
         isempty(phases) && throw(ArgumentError("OptimizationStrategy needs at least one phase"))
@@ -68,7 +80,7 @@ struct OptimizationStrategy{S<:AbstractSurrogateModel}
         max_time === nothing || max_time > 0 || throw(ArgumentError("max_time must be > 0"))
         new{S}(surrogate, collect(phases), Int(initial_design), Int(seed), Int(pool_size),
             checkpoint === nothing ? nothing : String(checkpoint), verbose, keep_outputs, warm,
-            surrogate_options, float(dedup_tolerance),
+            surrogate_options, float(dedup_tolerance), float(batch_min_distance),
             max_time === nothing ? nothing : float(max_time), on_evaluate)
     end
 end
@@ -117,7 +129,7 @@ mutable struct BayesOptimizer{S<:AbstractSurrogateModel}
     nrejected::Int
     design_pool::Vector{Vector{Float64}}
     design_attempts::Int
-    pending_u::Union{Nothing,Vector{Float64}}
+    pending::Vector{Vector{Float64}}      # proposed but not yet evaluated (unit cube)
     started_at::Float64
     stop_reason::Symbol
 end
@@ -134,7 +146,8 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
     end
 
     opt = BayesOptimizer{S}(space, objective, strategy, rng, Observation[],
-        Dict{Tuple,Float64}(), 0, Vector{Vector{Float64}}(), 0, nothing, time(), :budget)
+        Dict{Tuple,Float64}(), 0, Vector{Vector{Float64}}(), 0,
+        Vector{Vector{Float64}}(), time(), :budget)
 
     # injected history: reuse known evaluations, and record them so that a later
     # resume from the same checkpoint file does not lose them
@@ -166,18 +179,20 @@ function best(opt::BayesOptimizer)
     return best_obs
 end
 
-"The phase index the next evaluation belongs to (0 during the initial design)."
-function current_phase(opt::BayesOptimizer)
-    n = length(opt.observations)
-    n < opt.strategy.initial_design && return 0
-    position = n - opt.strategy.initial_design + 1
+"Phase index for the `position`-th proposal (1-based overall)."
+function _phase_index(opt::BayesOptimizer, position::Int)
+    position <= opt.strategy.initial_design && return 0
+    within = position - opt.strategy.initial_design        # 1-based inside the phases
     cumulative = 0
     for (k, phase) in enumerate(opt.strategy.phases)
         cumulative += phase.budget
-        position <= cumulative && return k
+        within <= cumulative && return k
     end
     return length(opt.strategy.phases)
 end
+
+"The phase index the next evaluation belongs to (0 during the initial design)."
+current_phase(opt::BayesOptimizer) = _phase_index(opt, length(opt.observations) + 1)
 
 # ── initial design ─────────────────────────────────────────────────────────
 function _next_design_point!(opt::BayesOptimizer)
@@ -213,15 +228,31 @@ function _dedup(pool::Vector{Vector{Float64}}, evaluated::Vector{Vector{Float64}
     return length(filtered) >= 8 ? filtered : pool
 end
 
-function _model_proposal!(opt::BayesOptimizer, phase::Phase)
-    X = [o.u for o in opt.observations if o.status === :ok]
-    y = [o.value for o in opt.observations if o.status === :ok]
-    isempty(X) && return _next_design_point!(opt)
+"Successful observations as (X, y) in the unit cube."
+function _training_data(opt::BayesOptimizer)
+    X = Vector{Vector{Float64}}()
+    y = Float64[]
+    for o in opt.observations
+        o.status === :ok || continue
+        push!(X, o.u); push!(y, o.value)
+    end
+    return X, y
+end
 
+"""
+    _propose_one!(opt, acquisition, X, y, proposed) -> u
+
+One model-based proposal. `X, y` is the surrogate training set (which may already contain
+the virtual values of points proposed earlier in the same batch); `proposed` are those
+batch points.
+"""
+function _propose_one!(opt::BayesOptimizer, acquisition::AbstractAcquisition,
+    X::Vector{Vector{Float64}}, y::Vector{Float64}, proposed::Vector{Vector{Float64}})
     surrogate = fit_surrogate(opt.strategy.surrogate, X, y; rng=opt.rng,
         opt.strategy.surrogate_options...)
     fmin = minimum(y)
     incumbent = X[argmin(y)]
+    evaluated = [o.u for o in opt.observations if o.status === :ok]
 
     feasible_pool = Vector{Vector{Float64}}()
     attempts = 0
@@ -240,11 +271,12 @@ function _model_proposal!(opt::BayesOptimizer, phase::Phase)
         error("BayesFit: no feasible candidate found; the feasible region is too small, " *
               "reparameterize the constraint instead of filtering it")
 
-    feasible_pool = _dedup(feasible_pool, X, opt.strategy.dedup_tolerance)
+    feasible_pool = _dedup(feasible_pool, evaluated, opt.strategy.dedup_tolerance)
+    feasible_pool = _dedup(feasible_pool, proposed, opt.strategy.batch_min_distance)
 
     predicted = [predict(surrogate, u) for u in feasible_pool]
     sigmas = [p[2] for p in predicted]
-    dmin = [minimum(sqrt(sum(abs2, u .- x)) for x in X) for u in feasible_pool]
+    dmin = [minimum(sqrt(sum(abs2, u .- x)) for x in evaluated) for u in feasible_pool]
     sigma_ref = median(sigmas)
     dmin_ref = median(dmin)
 
@@ -254,28 +286,74 @@ function _model_proposal!(opt::BayesOptimizer, phase::Phase)
         μ, σ = predicted[j]
         ctx = PoolContext(fmin, length(feasible_pool) == 1 ? σ : sigma_ref, dmin[j],
             length(feasible_pool) == 1 ? dmin[j] : dmin_ref)
-        s = score(phase.acquisition, μ, σ, ctx)
+        s = score(acquisition, μ, σ, ctx)
         if s > best_score
             best_score = s
             best_u = u
         end
     end
-    return best_u, from_unit(opt.space, best_u)
+    return best_u
+end
+
+"""
+    _propose_batch!(opt, n) -> Vector{Vector{Float64}}
+
+Propose `n` distinct unit-cube points. Points belonging to the initial-design stage come
+from a Latin-hypercube design; later ones greedily maximize the phase acquisition, each
+batch member being added to the surrogate with a virtual value (constant liar) and kept
+`batch_min_distance` away from the other batch members.
+"""
+function _propose_batch!(opt::BayesOptimizer, n::Int)
+    us = Vector{Vector{Float64}}()
+    base = length(opt.observations) + length(opt.pending)
+    for k in 1:n
+        position = base + k
+        if _phase_index(opt, position) == 0
+            u, _ = _next_design_point!(opt)
+            push!(us, u)
+            continue
+        end
+        X, y = _training_data(opt)
+        if isempty(X)
+            u, _ = _next_design_point!(opt)
+            push!(us, u)
+            continue
+        end
+        acquisition = opt.strategy.phases[_phase_index(opt, position)].acquisition
+        Xfit = vcat(X, us)
+        yfit = vcat(y, fill(minimum(y), length(us)))      # constant liar
+        push!(us, _propose_one!(opt, acquisition, Xfit, yfit, us))
+    end
+    return us
+end
+
+function _ask!(opt::BayesOptimizer, n::Int)
+    us = _propose_batch!(opt, n)
+    append!(opt.pending, us)
+    return [from_unit(opt.space, u) for u in us]
 end
 
 """
     ask!(optimizer) -> Vector{Float64}
+    ask!(optimizer, n) -> Vector{Vector{Float64}}
 
-Propose the next physical parameter vector to evaluate.
+Propose the next physical parameter vector, or `n` of them.
+
+Batch proposals are generated with a constant-liar rule (each new point is added to the
+surrogate with the current best value before the next one is scored) and are kept at least
+`batch_min_distance` apart in the unit cube, so that a batch explores distinct regions.
+Evaluate them in any order and report back with [`tell!`](@ref); [`tell!`](@ref) matches
+each result to the waiting proposal.
 """
 function ask!(opt::BayesOptimizer)
-    length(opt.observations) >= total_budget(opt.strategy) &&
-        error("BayesFit: budget exhausted")
-    phase_index = current_phase(opt)
-    u, θ = phase_index == 0 ? _next_design_point!(opt) :
-           _model_proposal!(opt, opt.strategy.phases[phase_index])
-    opt.pending_u = u
-    return θ
+    return ask!(opt, 1)[1]
+end
+
+function ask!(opt::BayesOptimizer, n::Integer)
+    n > 0 || throw(ArgumentError("ask!: n must be positive"))
+    remaining = total_budget(opt.strategy) - length(opt.observations) - length(opt.pending)
+    remaining <= 0 && error("BayesFit: budget exhausted (counting pending proposals)")
+    return _ask!(opt, min(Int(n), remaining))
 end
 
 """
@@ -284,14 +362,21 @@ end
 Record the outcome of evaluating `θ`.
 """
 function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::EvaluationResult)
-    u = opt.pending_u === nothing ? to_unit(opt.space, θ) : opt.pending_u
+    uθ = to_unit(opt.space, θ)
+    if isempty(opt.pending)
+        u = uθ
+    else
+        distances = [sqrt(sum(abs2, p .- uθ)) for p in opt.pending]
+        i = argmin(distances)
+        u = opt.pending[i]
+        deleteat!(opt.pending, i)
+    end
     elapsed = time() - opt.started_at
     observation = Observation(length(opt.observations) + 1, current_phase(opt), copy(u),
         float.(θ), result.value, result.status, 0.0,
         opt.strategy.keep_outputs ? result.output : nothing)
     push!(opt.observations, observation)
     result.status === :ok && (opt.cache[Tuple(round.(Int, u .* 1.0e6))] = result.value)
-    opt.pending_u = nothing
 
     if opt.strategy.checkpoint !== nothing
         _write_checkpoint_line!(opt.strategy.checkpoint, observation.iteration,

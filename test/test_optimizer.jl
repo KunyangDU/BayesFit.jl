@@ -137,6 +137,48 @@
         @test best_parameters(res) ≈ [0.3, 0.7]
     end
 
+    @testset "batch proposals" begin
+        # design-stage batch
+        strategy = OptimizationStrategy(GaussianProcessModel,
+            [Phase(ExpectedImprovementPlus(0.3), 6)]; initial_design=4, seed=1, verbose=false)
+        opt = BayesOptimizer(space, FunctionObjective(quadratic), strategy)
+        batch = ask!(opt, 3)
+        @test length(batch) == 3
+        @test all(length(θ) == 2 for θ in batch)
+        @test length(opt.pending) == 3
+        @test length(ask!(opt, 1)) == 1                 # 1 pending -> 4 total proposals
+
+        # out-of-order reporting still matches the proposals
+        for i in (3, 1, 2)
+            tell!(opt, batch[i], evaluate(opt.objective, batch[i]))
+        end
+        @test length(observations(opt)) == 3
+        @test length(opt.pending) == 1
+        @test all(o -> o.status === :ok, observations(opt))
+
+        # model-stage batch: points are distinct and spread out
+        strategy2 = OptimizationStrategy(GaussianProcessModel,
+            [Phase(ExpectedImprovementPlus(0.5), 10)]; initial_design=4, seed=2,
+            verbose=false, batch_min_distance=0.1)
+        opt2 = BayesOptimizer(space, FunctionObjective(quadratic), strategy2)
+        for _ in 1:5
+            θ = ask!(opt2)
+            tell!(opt2, θ, evaluate(opt2.objective, θ))
+        end
+        batch2 = ask!(opt2, 4)
+        @test length(batch2) == 4
+        u = [to_unit(opt2.space, θ) for θ in batch2]
+        for i in 1:4, j in (i + 1):4
+            @test sqrt(sum(abs2, u[i] .- u[j])) >= 0.099
+        end
+
+        # the budget counts pending proposals
+        remaining = total_budget(strategy2) - length(observations(opt2)) - length(opt2.pending)
+        @test remaining == 5
+        @test length(ask!(opt2, 100)) == 5
+        @test_throws Exception ask!(opt2)
+    end
+
     @testset "checkpoint and history files" begin
         dir = mktempdir()
         path = joinpath(dir, "history.csv")
