@@ -1,106 +1,13 @@
 # ────────────────────────────────────────────────────────────────────────────
-# Optimization strategy and the Bayesian optimizer
+# Optimizer: state, ask/tell, batched driver, convenience entry points
 # ────────────────────────────────────────────────────────────────────────────
-
-"""
-    Phase(acquisition, budget)
-
-One stage of the budget: `budget` evaluations governed by `acquisition`.
-Splitting the budget into phases is the portable way to move from exploration to
-refinement without changing the model.
-"""
-struct Phase
-    acquisition::AbstractAcquisition
-    budget::Int
-    function Phase(acquisition::AbstractAcquisition, budget::Integer)
-        budget >= 0 || throw(ArgumentError("Phase: budget must be >= 0"))
-        new(acquisition, Int(budget))
-    end
-end
-
-Base.show(io::IO, p::Phase) = print(io, "Phase(", p.acquisition, ", ", p.budget, ")")
-
-"""
-    OptimizationStrategy(surrogate, phases; initial_design = 8, seed = 1,
-                         pool_size = 4096, checkpoint = nothing, verbose = true)
-
-How to spend the evaluation budget.
-
-  * `surrogate` — the surrogate model type, e.g. [`KrigingModel`](@ref) or
-    [`KrigingModel`](@ref).
-  * `phases` — the acquisition schedule (see [`Phase`](@ref)).
-  * `initial_design` — number of space-filling points evaluated before the first phase.
-  * `pool_size` — number of candidate points scored per iteration.
-  * `checkpoint` — optional CSV path; one line is appended after every evaluation.
-  * `warm_start` — `(θ, value)` pairs injected as known observations (see
-    [`resume`](@ref)); they count toward the budget.
-  * `surrogate_options` — keyword arguments for the surrogate, e.g. `(p = 1.0,)` for
-    [`KrigingModel`](@ref).
-  * `dedup_tolerance` / `batch_min_distance` — spacing (unit cube) enforced against
-    already evaluated points / against the other members of a batch.
-  * `max_time` — soft wall-clock limit in seconds; sets `stop_reason = :time`.
-  * `on_evaluate` — callback `f(optimizer, observation)` invoked after every evaluation.
-  * `keep_outputs` — store the forward-model output of every evaluation in the
-    observations (used by [`residuals`](@ref)).
-"""
-struct OptimizationStrategy{S<:AbstractSurrogateModel}
-    surrogate::Type{S}
-    phases::Vector{Phase}
-    initial_design::Int
-    seed::Int
-    pool_size::Int
-    checkpoint::Union{Nothing,String}
-    verbose::Bool
-    keep_outputs::Bool
-    warm_start::Vector{Tuple{Vector{Float64},Float64}}
-    surrogate_options::NamedTuple
-    dedup_tolerance::Float64
-    batch_min_distance::Float64
-    max_time::Union{Nothing,Float64}
-    on_evaluate::Union{Nothing,Function}
-    local_refine::Bool
-    local_starts::Int
-    function OptimizationStrategy(surrogate::Type{S}, phases::AbstractVector{Phase};
-        initial_design::Integer=8, seed::Integer=1, pool_size::Integer=4096,
-        checkpoint::Union{Nothing,AbstractString}=nothing, verbose::Bool=true,
-        keep_outputs::Bool=false,
-        warm_start::AbstractVector=Tuple{Vector{Float64},Float64}[],
-        surrogate_options::NamedTuple=NamedTuple(),
-        dedup_tolerance::Real=1.0e-8,
-        batch_min_distance::Real=0.05,
-        max_time::Union{Nothing,Real}=nothing,
-        on_evaluate::Union{Nothing,Function}=nothing,
-        local_refine::Bool=false,
-        local_starts::Integer=8) where {S<:AbstractSurrogateModel}
-        isempty(phases) && throw(ArgumentError("OptimizationStrategy needs at least one phase"))
-        initial_design >= 1 || throw(ArgumentError("initial_design must be >= 1"))
-        warm = Tuple{Vector{Float64},Float64}[]
-        for t in warm_start
-            (t isa Tuple && length(t) == 2 && t[1] isa AbstractVector && t[2] isa Real) ||
-                throw(ArgumentError("warm_start entries must be (θ::AbstractVector, value::Real) tuples"))
-            push!(warm, (float.(t[1]), float(t[2])))
-        end
-        dedup_tolerance >= 0 || throw(ArgumentError("dedup_tolerance must be >= 0"))
-        max_time === nothing || max_time > 0 || throw(ArgumentError("max_time must be > 0"))
-        new{S}(surrogate, collect(phases), Int(initial_design), Int(seed), Int(pool_size),
-            checkpoint === nothing ? nothing : String(checkpoint), verbose, keep_outputs, warm,
-            surrogate_options, float(dedup_tolerance), float(batch_min_distance),
-            max_time === nothing ? nothing : float(max_time), on_evaluate,
-            local_refine, Int(local_starts))
-    end
-end
-
-total_budget(s::OptimizationStrategy) = s.initial_design + sum(p.budget for p in s.phases)
-
-Base.show(io::IO, s::OptimizationStrategy) =
-    print(io, "OptimizationStrategy(", s.surrogate, ", ", length(s.phases),
-        " phases, budget ", total_budget(s), ")")
 
 """
     Observation
 
 One evaluated point: iteration index, phase (0 for the initial design), unit-cube and
-physical coordinates, objective value, status and wall-clock time.
+physical coordinates, objective value, status, kept forward output and the violations of
+expensive constraints.
 """
 struct Observation
     iteration::Int
@@ -109,15 +16,14 @@ struct Observation
     theta::Vector{Float64}
     value::Float64
     status::Symbol
-    seconds::Float64
     output::Any
     constraints::Vector{Float64}     # expensive-constraint violations (empty if unused)
 end
 
-"Backwards-compatible constructor without the constraint vector."
+"Convenience constructor without the constraint vector."
 Observation(iteration::Int, phase::Int, u::Vector{Float64}, theta::Vector{Float64},
-    value::Float64, status::Symbol, seconds::Float64, output) =
-    Observation(iteration, phase, u, theta, value, status, seconds, output, Float64[])
+    value::Float64, status::Symbol, output) =
+    Observation(iteration, phase, u, theta, value, status, output, Float64[])
 
 Base.show(io::IO, o::Observation) =
     print(io, "Observation(#", o.iteration, ", ", o.status, ", value=", o.value, ")")
@@ -136,7 +42,6 @@ mutable struct BayesOptimizer{S<:AbstractSurrogateModel}
     strategy::OptimizationStrategy{S}
     rng::Random.AbstractRNG
     observations::Vector{Observation}
-    cache::Dict{Tuple,Float64}
     nrejected::Int
     design_pool::Vector{Vector{Float64}}
     design_attempts::Int
@@ -157,14 +62,13 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
     end
 
     opt = BayesOptimizer{S}(space, objective, strategy, rng, Observation[],
-        Dict{Tuple,Float64}(), 0, Vector{Vector{Float64}}(), 0,
-        Vector{Vector{Float64}}(), time(), :budget)
+        0, Vector{Vector{Float64}}(), 0, Vector{Vector{Float64}}(), time(), :budget)
 
     # injected history: reuse known evaluations, and record them so that a later
     # resume from the same checkpoint file does not lose them
     for (θ, value) in strategy.warm_start
         observation = Observation(length(opt.observations) + 1, 0,
-            to_unit(space, θ), θ, value, :ok, 0.0, nothing)
+            to_unit(space, θ), θ, value, :ok, nothing)
         push!(opt.observations, observation)
         path === nothing && continue
         _write_checkpoint_line!(path, observation.iteration, 0, observation.theta,
@@ -252,6 +156,23 @@ function _training_data(opt::BayesOptimizer)
 end
 
 """
+    _score_pool(predicted, dmin, acquisition, fmin, sigma_ref, dmin_ref, weights) -> Vector
+
+Acquisition value for every pool candidate, times its feasibility weight.
+"""
+function _score_pool(predicted::Vector{Tuple{Float64,Float64}}, dmin::Vector{Float64},
+    acquisition::AbstractAcquisition, fmin::Float64, sigma_ref::Float64,
+    dmin_ref::Float64, weights::Vector{Float64})
+    scores = Vector{Float64}(undef, length(predicted))
+    for j in eachindex(predicted)
+        μ, σ = predicted[j]
+        scores[j] = score(acquisition, μ, σ, PoolContext(fmin, sigma_ref, dmin[j], dmin_ref)) *
+                    weights[j]
+    end
+    return scores
+end
+
+"""
     _propose_one!(opt, acquisition, X, y, proposed) -> u
 
 One model-based proposal. `X, y` is the surrogate training set (which may already contain
@@ -287,10 +208,11 @@ function _propose_one!(opt::BayesOptimizer, acquisition::AbstractAcquisition,
     feasible_pool = _dedup(feasible_pool, proposed, opt.strategy.batch_min_distance)
 
     predicted = [predict(surrogate, u) for u in feasible_pool]
-    sigmas = [p[2] for p in predicted]
     dmin = [minimum(sqrt(sum(abs2, u .- x)) for x in evaluated) for u in feasible_pool]
-    sigma_ref = median(sigmas)
-    dmin_ref = median(dmin)
+    # reference scales for the exploration-ratio acquisition: a single candidate makes
+    # the pool median degenerate, so fall back to that candidate's own value
+    sigma_ref = length(predicted) == 1 ? predicted[1][2] : median(p[2] for p in predicted)
+    dmin_ref = length(dmin) == 1 ? dmin[1] : median(dmin)
 
     constraint_models = _constraint_surrogates(opt)
     # with expensive constraints the incumbent must be a *feasible* observation,
@@ -302,22 +224,13 @@ function _propose_one!(opt::BayesOptimizer, acquisition::AbstractAcquisition,
                               all(o.constraints .<= 0)]
         isempty(feasible_values) || (fmin_eff = minimum(feasible_values))
     end
-    scores = Vector{Float64}(undef, length(feasible_pool))
-    for (j, u) in enumerate(feasible_pool)
-        μ, σ = predicted[j]
-        ctx = PoolContext(fmin_eff, length(feasible_pool) == 1 ? σ : sigma_ref, dmin[j],
-            length(feasible_pool) == 1 ? dmin[j] : dmin_ref)
-        scores[j] = score(acquisition, μ, σ, ctx) *
-                    _feasibility_probability(constraint_models, u)
-    end
+    weights = [_feasibility_probability(constraint_models, u) for u in feasible_pool]
+    scores = _score_pool(predicted, dmin, acquisition, fmin_eff, sigma_ref, dmin_ref,
+        weights)
     if constraint_models !== nothing && maximum(scores) <= 0.0
         # everything looks infeasible: fall back to the unconstrained ranking
-        for (j, u) in enumerate(feasible_pool)
-            μ, σ = predicted[j]
-            ctx = PoolContext(fmin, length(feasible_pool) == 1 ? σ : sigma_ref, dmin[j],
-                length(feasible_pool) == 1 ? dmin[j] : dmin_ref)
-            scores[j] = score(acquisition, μ, σ, ctx)
-        end
+        scores = _score_pool(predicted, dmin, acquisition, fmin, sigma_ref, dmin_ref,
+            ones(length(feasible_pool)))
     end
     order = sortperm(scores; rev=true)
     best_u = feasible_pool[order[1]]
@@ -482,11 +395,10 @@ function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::Evaluati
     end
     elapsed = time() - opt.started_at
     observation = Observation(length(opt.observations) + 1, current_phase(opt), copy(u),
-        float.(θ), result.value, result.status, 0.0,
+        float.(θ), result.value, result.status,
         opt.strategy.keep_outputs ? result.output : nothing,
         collect(Float64, result.constraints))
     push!(opt.observations, observation)
-    result.status === :ok && (opt.cache[Tuple(round.(Int, u .* 1.0e6))] = result.value)
 
     if opt.strategy.checkpoint !== nothing
         _write_checkpoint_line!(opt.strategy.checkpoint, observation.iteration,
@@ -564,11 +476,13 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
         length(values) == length(pts) || throw(DimensionMismatch(
             "run_batched!: evaluator returned $(length(values)) values for $(length(pts)) points"))
         for (θ, v) in zip(pts, values)
-            if v isa Tuple
+            observation = if v isa Tuple
                 tell!(opt, θ, float(v[1]); constraints=collect(Float64, v[2]))
             else
                 tell!(opt, θ, float(v))
             end
+            opt.strategy.on_evaluate === nothing ||
+                opt.strategy.on_evaluate(opt, observation)
         end
         on_wave === nothing || on_wave(opt, wave, pts, values)
         if opt.strategy.max_time !== nothing && time() - opt.started_at >= opt.strategy.max_time

@@ -3,8 +3,8 @@
 本文件写给"要调用这个库去完成一次拟合"的 agent。目标是：读完能立刻动手，
 并且知道哪些做法会静默出错。
 
-- 库代码：`src/`（13 个文件，无物理、无调度器依赖）
-- 测试：`test/`（272 个断言）
+- 库代码：`src/`（14 个文件，无物理、无调度器依赖）
+- 测试：`test/`（273 个断言）
 - 典型用例：昂贵（分钟~小时/次）、低维（2–6 维）、无梯度、基本确定性的黑箱优化
 
 ---
@@ -59,13 +59,14 @@
 | `losses.jl` | `QuadraticLoss`、`loss`、`residuals` | 加损失（χ²、Huber…） |
 | `constraints.jl` | `FeasibilityConstraint` / `ValidityConstraint` / `ExpensiveConstraint`（cEI）、`satisfied` | 加约束类型 |
 | `objectives.jl` | `FunctionObjective` / `ResponseObjective`、`evaluate` | 加目标种类 |
-| `optimizer.jl` | `Phase`、`OptimizationStrategy`、`BayesOptimizer`、`ask!/tell!/run!/run_batched!`、`optimize`、`fit` | 加调度策略 |
+| `strategy.jl` | `Phase`、`OptimizationStrategy`、`total_budget` | 加策略选项 |
+| `optimizer.jl` | `Observation`、`BayesOptimizer`、`ask!/tell!/run!/run_batched!`、`optimize`、`fit` | 加调度逻辑 |
 | `results.jl` | `OptimizationResult`、访问器、CSV 输出、`residuals` | 加报告 |
 | `checkpoint.jl` | `Checkpoint`、`read_checkpoint`、`resume` | 改文件格式 |
 | `io.jl` | `posterior_grid`、`save_object/load_object`、`save_result/load_result`（JLD2） | 改持久化格式 |
 
 依赖方向：`parameters → utils → surrogates/acquisitions/responses/losses/constraints →
-objectives → optimizer → results/checkpoint/io`。**物理代码永远不进这里。**
+objectives → strategy → optimizer → results/checkpoint/io`。**物理代码永远不进这里。**
 
 **什么委托、什么自研**（改代码前先看这张表，别重复实现已有的东西）：
 

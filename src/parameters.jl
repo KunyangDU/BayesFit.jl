@@ -110,18 +110,45 @@ Convenience constructors for the parameter types.
 parameter(name::Symbol, value::Real) = FixedParameter(Symbol(name), float(value))
 parameter(name::Symbol, lower::Real, upper::Real; scale::Symbol=:linear) =
     FreeParameter(Symbol(name), lower, upper; scale=scale)
+"""
+    integer_parameter(name, lower, upper) -> IntegerParameter
+
+Convenience constructor for [`IntegerParameter`](@ref).
+"""
 integer_parameter(name::Symbol, lower::Integer, upper::Integer) =
     IntegerParameter(Symbol(name), lower, upper)
-derived_parameter(name::Symbol, f::Function) = DerivedParameter(Symbol(name), f)
+
+"""
+    categorical_parameter(name, levels) -> CategoricalParameter
+
+Convenience constructor for [`CategoricalParameter`](@ref).
+"""
 categorical_parameter(name::Symbol, levels::AbstractVector) =
     CategoricalParameter(Symbol(name), levels)
 
+"""
+    derived_parameter(name, f) -> DerivedParameter
+
+Convenience constructor for [`DerivedParameter`](@ref).
+"""
+derived_parameter(name::Symbol, f::Function) = DerivedParameter(Symbol(name), f)
+
+"""
+    is_free(p) -> Bool
+
+Whether the parameter takes a coordinate in the unit cube (free, integer or categorical).
+"""
 is_free(::FixedParameter) = false
 is_free(::FreeParameter) = true
 is_free(::IntegerParameter) = true
 is_free(::CategoricalParameter) = true
 is_free(::DerivedParameter) = false
 
+"""
+    is_derived(p) -> Bool
+
+Whether the parameter is computed from the others instead of being searched.
+"""
 is_derived(p::AbstractParameter) = p isa DerivedParameter
 is_derived(::DerivedParameter) = true
 

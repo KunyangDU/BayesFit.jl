@@ -1,6 +1,6 @@
 # BayesFit
 
-[![Tests](https://img.shields.io/badge/tests-272%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-273%20passing-brightgreen)]()
 [![Julia](https://img.shields.io/badge/julia-%E2%89%A51.9-blue)]()
 
 A small Bayesian-optimization library for **expensive, low-dimensional, deterministic**
@@ -208,7 +208,7 @@ back to random search.
 ## Development
 
 ```bash
-julia --project=. -e 'using Pkg; Pkg.test()'    # 272 tests
+julia --project=. -e 'using Pkg; Pkg.test()'    # 273 tests
 julia --project=docs docs/make.jl               # build the documentation
 ```
 

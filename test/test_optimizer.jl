@@ -186,8 +186,10 @@
     end
 
     @testset "batched driver" begin
+        seen = Int[]
         strategy = OptimizationStrategy(KrigingModel,
-            [Phase(ExpectedImprovementPlus(0.3), 8)]; initial_design=4, seed=15, verbose=false)
+            [Phase(ExpectedImprovementPlus(0.3), 8)]; initial_design=4, seed=15, verbose=false,
+            on_evaluate=(o, obs) -> push!(seen, obs.iteration))
         opt = BayesOptimizer(space, FunctionObjective(quadratic), strategy)
 
         waves = Int[]
@@ -198,6 +200,7 @@
         res = run_batched!(opt; batch=4, evaluator=evaluator,
             on_wave=(o, w, pts, vals) -> nothing)
         @test length(observations(res)) == 12
+        @test length(seen) == 12          # on_evaluate also fires in batch mode
         @test res.n_evaluations == 12
         @test all(==(4), waves[2:end])           # design wave may be smaller
         @test best_value(res) < 1.0e-2

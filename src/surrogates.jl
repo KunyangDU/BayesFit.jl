@@ -50,13 +50,13 @@ function _minimize(f, x0::Vector{Float64}; max_iterations::Int=400, tolerance::F
     return Optim.minimizer(result), Optim.minimum(result)
 end
 
+_shape(v::AbstractVector, d::Int) = d == 1 ? v[1] : v
+
 """
     fit_surrogate(::Type{<:AbstractSurrogateModel}, X, y; rng) -> AbstractSurrogateModel
 
 Fit a surrogate to the unit-cube design `X` with observations `y`.
 """
-_shape(v::AbstractVector, d::Int) = d == 1 ? v[1] : v
-
 function fit_surrogate(::Type{KrigingModel}, X::Vector{Vector{Float64}},
     y::Vector{Float64}; rng::AbstractRNG=Random.MersenneTwister(0),
     p::Union{Real,AbstractVector{<:Real}}=2.0,
@@ -99,4 +99,5 @@ end
 
 Base.show(io::IO, m::KrigingModel) = print(io, "KrigingModel(n=", length(m.y),
     ", p=", length(m.p) == 1 ? m.p[1] : string(m.p),
-    ", theta=", m.theta === nothing ? "fitted" : "fixed", ")")
+    ", theta=", m.theta === nothing ? "fitted" : (m.optimize_theta ? "warm-started" : "fixed"),
+    ")")
