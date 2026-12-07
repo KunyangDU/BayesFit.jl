@@ -34,6 +34,7 @@ ParameterSpace
 to_unit
 from_unit
 bounds
+dimension
 is_free
 is_derived
 parameter_names
@@ -107,6 +108,9 @@ OptimizationStrategy
 total_budget
 Observation
 BayesOptimizer
+best
+observations
+result
 ask!
 tell!
 run!

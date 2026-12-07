@@ -158,6 +158,9 @@ residuals(l, response, prediction)               # 逐点残差（诊断用）
 | `ExpensiveConstraint(:name, θ -> 违反量)` | 评估时一起算 | 那次评估（无法避免） | 学出可行边界，采集函数乘 `P(feasible)` |
 
 ```julia
+# 能从正演输出直接读出的约束（截断误差、收敛标志）不要重算一遍：
+ExpensiveConstraint(:trunc, out -> out.trunc; from_output = true)
+
 feasible  = [FeasibilityConstraint(:simplex, θ -> θ[1] + θ[2] - 1.0)]
 validity  = [ValidityConstraint(:converged, out -> out.trunc < 1e-3)]
 expensive = [ExpensiveConstraint(:xmax, θ -> θ[1] - 0.6)]      # 要跑一次才知道
@@ -167,7 +170,9 @@ expensive = [ExpensiveConstraint(:xmax, θ -> θ[1] - 0.6)]      # 要跑一次�
 `run_batched!` 的 evaluator 可返回 `(value, constraints)` 元组）。优化器为每个约束拟合一个
 "违反量 GP"，把采集函数乘上可行概率 `Φ(-μ_g/σ_g)`，并用**可行观测**的最优值作 EI 的
 incumbent（否则 EI 会一直追不可行区的更优点）。没有约束值时该约束自动失效；
-`best`/`best_parameters` 在有昂贵约束时只挑可行点（全不可行才回退）。
+`best`/`best_parameters` 在有昂贵约束时只挑可行点（全不可行才回退；约束值未知的观测不算可行）。
+检查点会把约束值写进 `constraints` 列，`resume(...; with_constraints=true)` 可一并恢复；
+旧文件没有该列时约束值视为"未知"。
 
 ### 3.5 目标
 
@@ -195,11 +200,13 @@ OptimizationStrategy(surrogate, phases;
     local_refine=false, local_starts=8)
 
 BayesOptimizer(space, objective, strategy)
-ask!(opt)            -> Vector{Float64}          # 单点
-ask!(opt, n)         -> Vector{Vector{Float64}}  # 批量（constant liar）
+ask!(opt)            -> Vector{Float64}          # 单点（耗尽时抛错）
+ask!(opt, n)         -> Vector{Vector{Float64}}  # 批量；可能少于 n，空 = 空间耗尽
 tell!(opt, θ, result::EvaluationResult)          # 或 tell!(opt, θ, value::Real)
 run!(opt)            -> OptimizationResult       # 顺序跑完
 run_batched!(opt; batch=4, evaluator, on_wave)   -> OptimizationResult
+# evaluator 返回 Real / (value, constraints) / EvaluationResult 均可；
+# evaluator 抛错时待评估队列会被释放，预算不会卡住
 ```
 
 采集函数（位置参数，均有默认值）：`ExpectedImprovement()`（可传 `xi`）、
@@ -208,6 +215,10 @@ run_batched!(opt; batch=4, evaluator, on_wave)   -> OptimizationResult
 
 `local_refine=true` + `local_starts=k`：在候选池 top-k 附近对采集函数做局部模式搜索。
 维度 6+ 建议开（随机撒点覆盖不住）；2–3 维几乎无差别。
+
+**提案与回传的匹配**：`tell!` 按**解码后的物理坐标**在待评估队列里找对应提案；
+找不到（异步返回了没提议过的点）时，按实际 θ 记录，且不动待评估队列。整数/类别参数
+在解码后去重，所以同一组离散值不会被重复评估。
 
 ### 3.7 便捷入口
 
@@ -225,7 +236,7 @@ fit(space, forward, responses;
 ```julia
 res = fit(...)
 best_parameters(res) / best_value(res) / observations(res)
-res.stop_reason        # :budget 或 :time
+res.stop_reason        # :budget / :time / :exhausted（离散空间被评估完）
 res.n_evaluations / res.n_failed / res.n_invalid / res.n_rejected
 history_table(res)     # 打印
 write_history(res, "h.csv")
@@ -239,8 +250,9 @@ save_result(res, "runs/result.jld2")            # 整个结果（含 observation
 load_result("runs/result.jld2")
 
 # 断点
-cp = read_checkpoint("checkpoint.csv")       # Checkpoint（names/theta/value/status）
+cp = read_checkpoint("checkpoint.csv")   # 列: iteration,phase,<params>,value,status,elapsed,constraints
 rows = resume("checkpoint.csv"; names=parameter_names(space))   # Vector{(θ, value)}
+rows = resume("checkpoint.csv"; with_constraints=true)  # 3 元组，续跑保留昂贵约束值
 strategy = OptimizationStrategy(...; warm_start=rows, checkpoint="new.csv")
 ```
 
@@ -369,6 +381,8 @@ space = ParameterSpace(parameter(:J, 0.6, 1.4), parameter(:Δ, 0.4, 1.2), parame
 | 结果随 `seed` 差很多 | 预算太小 / 目标多峰 | 加大 `initial_design`，或跑 2–3 个种子取最优 |
 | 维度 8+ 后明显退化 | 候选池随机撒点在高维无效 | `local_refine=true`；减少维度或分批 |
 | cEI 仍往不可行区跑 | 早期没有可行点，或约束值没返回 | 检查 `observations[i].constraints` 非空；给更多初始点 |
+| 预测整体为 NaN 却是"最优" | 全缺失预测现在判 `:invalid`；旧版会返回 -300 | 升级后自动消失；部分缺失请确认覆盖率 |
+| 整数/类别空间很快停下 | 所有离散点都评估过了 | `res.stop_reason == :exhausted`；这是预期行为 |
 
 ---
 

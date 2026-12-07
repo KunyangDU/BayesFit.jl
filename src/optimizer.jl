@@ -66,13 +66,15 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
 
     # injected history: reuse known evaluations, and record them so that a later
     # resume from the same checkpoint file does not lose them
-    for (θ, value) in strategy.warm_start
+    for entry in strategy.warm_start
+        θ, value = entry[1], entry[2]
+        violations = length(entry) == 3 ? collect(Float64, entry[3]) : Float64[]
         observation = Observation(length(opt.observations) + 1, 0,
-            to_unit(space, θ), θ, value, :ok, nothing)
+            to_unit(space, θ), θ, value, :ok, nothing, violations)
         push!(opt.observations, observation)
         path === nothing && continue
         _write_checkpoint_line!(path, observation.iteration, 0, observation.theta,
-            observation.value, "warm", 0.0)
+            observation.value, "warm", 0.0, observation.constraints)
     end
     return opt
 end
@@ -89,9 +91,11 @@ When expensive constraints are in use, observations that violate them are not ca
 function best(opt::BayesOptimizer)
     successful = [o for o in opt.observations if o.status === :ok]
     isempty(successful) && return nothing
-    feasible = [o for o in successful
-                if isempty(o.constraints) || all(o.constraints .<= 0)]
-    pool = isempty(feasible) ? successful : feasible
+    # an empty constraint vector means "unknown" (e.g. resumed from an old checkpoint):
+    # such points are not treated as feasible when a known-feasible point exists
+    known_feasible = [o for o in successful
+                      if !isempty(o.constraints) && all(o.constraints .<= 0)]
+    pool = isempty(known_feasible) ? successful : known_feasible
     return pool[argmin([o.value for o in pool])]
 end
 
@@ -115,7 +119,9 @@ function _next_design_point!(opt::BayesOptimizer)
     d = dimension(opt.space)
     while true
         if isempty(opt.design_pool)
-            remaining = max(opt.strategy.initial_design - length(opt.observations), 1)
+            # a one-point Latin hypercube is always the centre of the cube, so refilling
+            # with a single point would propose the same fallback point over and over
+            remaining = max(opt.strategy.initial_design - length(opt.observations), 2)
             opt.design_pool = latin_hypercube(opt.rng, d, remaining)
         end
         u = pop!(opt.design_pool)
@@ -180,7 +186,8 @@ the virtual values of points proposed earlier in the same batch); `proposed` are
 batch points.
 """
 function _propose_one!(opt::BayesOptimizer, acquisition::AbstractAcquisition,
-    X::Vector{Vector{Float64}}, y::Vector{Float64}, proposed::Vector{Vector{Float64}})
+    X::Vector{Vector{Float64}}, y::Vector{Float64}, proposed::Vector{Vector{Float64}},
+    constraint_models=nothing)
     surrogate = fit_surrogate(opt.strategy.surrogate, X, y; rng=opt.rng,
         opt.strategy.surrogate_options...)
     fmin = minimum(y)
@@ -207,6 +214,15 @@ function _propose_one!(opt::BayesOptimizer, acquisition::AbstractAcquisition,
     feasible_pool = _dedup(feasible_pool, evaluated, opt.strategy.dedup_tolerance)
     feasible_pool = _dedup(feasible_pool, proposed, opt.strategy.batch_min_distance)
 
+    # integer/categorical coordinates decode many unit-cube points to the same θ:
+    # skip candidates whose decoded parameters are already evaluated or proposed
+    known = Set(Tuple(round.(o.theta; digits=9)) for o in opt.observations)
+    for u in proposed
+        push!(known, Tuple(round.(from_unit(opt.space, u); digits=9)))
+    end
+    filter!(u -> !(Tuple(round.(from_unit(opt.space, u); digits=9)) in known), feasible_pool)
+    isempty(feasible_pool) && return nothing
+
     predicted = [predict(surrogate, u) for u in feasible_pool]
     dmin = [minimum(sqrt(sum(abs2, u .- x)) for x in evaluated) for u in feasible_pool]
     # reference scales for the exploration-ratio acquisition: a single candidate makes
@@ -214,7 +230,6 @@ function _propose_one!(opt::BayesOptimizer, acquisition::AbstractAcquisition,
     sigma_ref = length(predicted) == 1 ? predicted[1][2] : median(p[2] for p in predicted)
     dmin_ref = length(dmin) == 1 ? dmin[1] : median(dmin)
 
-    constraint_models = _constraint_surrogates(opt)
     # with expensive constraints the incumbent must be a *feasible* observation,
     # otherwise EI keeps chasing an infeasible point that the constraints forbid
     fmin_eff = fmin
@@ -318,6 +333,44 @@ function _acquisition_at(opt::BayesOptimizer, surrogate, acquisition::AbstractAc
 end
 
 """
+    _design_point_unique!(opt, seen) -> Union{Nothing, Vector{Float64}}
+
+Next initial-design point whose decoded parameters are not in `seen`; `nothing` when the
+space is exhausted (relevant for discrete spaces, where many unit-cube points decode onto
+the same θ).
+"""
+function _design_point_unique!(opt::BayesOptimizer, seen::Set; attempts::Int=10_000)
+    for _ in 1:attempts
+        u, θ = _next_design_point!(opt)
+        Tuple(round.(θ; digits=9)) in seen && continue
+        return u
+    end
+    return nothing
+end
+
+"""
+    _unique_random_point!(opt, seen) -> Union{Nothing, Vector{Float64}}
+
+Uniformly random unit-cube point whose decoded parameters are feasible and not in
+`seen`. Used when the design phase is over but too few successful evaluations exist to
+fit a surrogate (a Latin hypercube of one point would always be the cube centre).
+"""
+function _unique_random_point!(opt::BayesOptimizer, seen::Set; attempts::Int=10_000)
+    d = dimension(opt.space)
+    for _ in 1:attempts
+        u = rand(opt.rng, d)
+        θ = from_unit(opt.space, u)
+        if !is_feasible(opt.objective, θ)
+            opt.nrejected += 1
+            continue
+        end
+        Tuple(round.(θ; digits=9)) in seen && continue
+        return u
+    end
+    return nothing
+end
+
+"""
     _propose_batch!(opt, n) -> Vector{Vector{Float64}}
 
 Propose `n` distinct unit-cube points. Points belonging to the initial-design stage come
@@ -328,29 +381,40 @@ batch member being added to the surrogate with a virtual value (constant liar) a
 function _propose_batch!(opt::BayesOptimizer, n::Int)
     us = Vector{Vector{Float64}}()
     base = length(opt.observations) + length(opt.pending)
+    # the constraint surrogates only see real evaluations, which do not change inside a
+    # batch, so fit them once instead of once per proposal
+    constraint_models = _constraint_surrogates(opt)
+    seen = Set(Tuple(round.(o.theta; digits=9)) for o in opt.observations)
     for k in 1:n
         position = base + k
         if _phase_index(opt, position) == 0
-            u, _ = _next_design_point!(opt)
+            u = _design_point_unique!(opt, seen)
+            u === nothing && break
             push!(us, u)
+            push!(seen, Tuple(round.(from_unit(opt.space, u); digits=9)))
             continue
         end
         X, y = _training_data(opt)
-        if isempty(X)
-            u, _ = _next_design_point!(opt)
+        if length(y) < 2                      # a surrogate needs at least two points
+            u = _unique_random_point!(opt, seen)
+            u === nothing && break
             push!(us, u)
+            push!(seen, Tuple(round.(from_unit(opt.space, u); digits=9)))
             continue
         end
         acquisition = opt.strategy.phases[_phase_index(opt, position)].acquisition
         Xfit = vcat(X, us)
         yfit = vcat(y, fill(minimum(y), length(us)))      # constant liar
-        push!(us, _propose_one!(opt, acquisition, Xfit, yfit, us))
+        u = _propose_one!(opt, acquisition, Xfit, yfit, us, constraint_models)
+        u === nothing && break                # search space exhausted
+        push!(us, u)
     end
     return us
 end
 
 function _ask!(opt::BayesOptimizer, n::Int)
     us = _propose_batch!(opt, n)
+    isempty(us) && return Vector{Vector{Float64}}[]
     append!(opt.pending, us)
     return [from_unit(opt.space, u) for u in us]
 end
@@ -368,9 +432,18 @@ Evaluate them in any order and report back with [`tell!`](@ref); [`tell!`](@ref)
 each result to the waiting proposal.
 """
 function ask!(opt::BayesOptimizer)
-    return ask!(opt, 1)[1]
+    points = ask!(opt, 1)
+    isempty(points) && error("BayesFit: no candidate point left; the discrete search " *
+                             "space is exhausted (every point has been evaluated)")
+    return points[1]
 end
 
+"""
+    ask!(optimizer, n) -> Vector{Vector{Float64}}
+
+Propose up to `n` points. Fewer are returned when the remaining budget or the discrete
+search space runs out; an empty vector means nothing is left to propose.
+"""
 function ask!(opt::BayesOptimizer, n::Integer)
     n > 0 || throw(ArgumentError("ask!: n must be positive"))
     remaining = total_budget(opt.strategy) - length(opt.observations) - length(opt.pending)
@@ -388,10 +461,19 @@ function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::Evaluati
     if isempty(opt.pending)
         u = uθ
     else
-        distances = [sqrt(sum(abs2, p .- uθ)) for p in opt.pending]
+        # an asynchronous worker may return a point that was never proposed (or return
+        # out of order): only consume a pending proposal when the *decoded* parameters
+        # match. Comparing unit-cube coordinates would fail for integer/categorical
+        # coordinates, whose decode rounds several unit values onto the same θ.
+        decoded = [from_unit(opt.space, p) for p in opt.pending]
+        distances = [sqrt(sum(abs2, q .- θ)) for q in decoded]
         i = argmin(distances)
-        u = opt.pending[i]
-        deleteat!(opt.pending, i)
+        if distances[i] <= 1.0e-9 * max(1.0, maximum(abs, θ))
+            u = opt.pending[i]
+            deleteat!(opt.pending, i)
+        else
+            u = uθ
+        end
     end
     elapsed = time() - opt.started_at
     observation = Observation(length(opt.observations) + 1, current_phase(opt), copy(u),
@@ -403,7 +485,7 @@ function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::Evaluati
     if opt.strategy.checkpoint !== nothing
         _write_checkpoint_line!(opt.strategy.checkpoint, observation.iteration,
             observation.phase, observation.theta, observation.value, string(observation.status),
-            elapsed)
+            elapsed, observation.constraints)
     end
     if opt.strategy.verbose
         @printf("  [%3d] phase %d  value = %.6g  %s\n", observation.iteration,
@@ -434,7 +516,12 @@ function run!(opt::BayesOptimizer)
     opt.stop_reason = :budget
     total = total_budget(opt.strategy)
     while length(opt.observations) < total
-        θ = ask!(opt)
+        points = ask!(opt, 1)
+        if isempty(points)
+            opt.stop_reason = :exhausted
+            break
+        end
+        θ = points[1]
         observation = tell!(opt, θ, evaluate(opt.objective, θ))
         opt.strategy.on_evaluate === nothing ||
             opt.strategy.on_evaluate(opt, observation)
@@ -470,13 +557,32 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
     wave = 0
     while length(opt.observations) + length(opt.pending) < total
         pts = ask!(opt, min(batch, total - length(opt.observations) - length(opt.pending)))
-        isempty(pts) && break
+        if isempty(pts)
+            opt.stop_reason = :exhausted
+            break
+        end
         wave += 1
-        values = evaluator(pts)
+        values = try
+            evaluator(pts)
+        catch
+            # the batch never produced results: release the proposals so the budget is
+            # not silently consumed by points that will never be told
+            for p in pts
+                i = findfirst(==(p), opt.pending)
+                i === nothing || deleteat!(opt.pending, i)
+            end
+            rethrow()
+        end
         length(values) == length(pts) || throw(DimensionMismatch(
             "run_batched!: evaluator returned $(length(values)) values for $(length(pts)) points"))
+        for v in values
+            v isa EvaluationResult || v isa Tuple || v isa Real ||
+                throw(ArgumentError("run_batched!: evaluator must return Real, (value, constraints) tuples or EvaluationResult, got $(typeof(v))"))
+        end
         for (θ, v) in zip(pts, values)
-            observation = if v isa Tuple
+            observation = if v isa EvaluationResult
+                tell!(opt, θ, v)
+            elseif v isa Tuple
                 tell!(opt, θ, float(v[1]); constraints=collect(Float64, v[2]))
             else
                 tell!(opt, θ, float(v))

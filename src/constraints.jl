@@ -61,15 +61,27 @@ tuples. When no values are available the constraint is simply inactive.
 struct ExpensiveConstraint <: AbstractConstraint
     name::Symbol
     g::Function
+    from_output::Bool
 end
+
+"""
+    ExpensiveConstraint(name, g; from_output = false)
+
+With `from_output = true`, `g` is applied to the **forward output** instead of `θ`, so a
+constraint that is already known from the same evaluation (a truncation error, a
+convergence flag) does not need a second solve.
+"""
+ExpensiveConstraint(name::Symbol, g::Function; from_output::Bool=false) =
+    ExpensiveConstraint(Symbol(name), g, from_output)
 
 Base.show(io::IO, c::ExpensiveConstraint) = print(io, "ExpensiveConstraint(:", c.name, ")")
 
 "Violation of an expensive constraint, with `<= 0` meaning satisfied."
-function violation(c::ExpensiveConstraint, θ)
-    v = c.g(θ)
-    return v isa Bool ? (v ? 0.0 : 1.0) : float(v)
-end
+violation(c::ExpensiveConstraint, θ, output=nothing) =
+    _as_violation(c.from_output ? c.g(output) : c.g(θ))
+
+_as_violation(v::Bool) = v ? 0.0 : 1.0
+_as_violation(v::Real) = float(v)
 
 Base.show(io::IO, c::FeasibilityConstraint) = print(io, "FeasibilityConstraint(:", c.name, ")")
 Base.show(io::IO, c::ValidityConstraint) = print(io, "ValidityConstraint(:", c.name, ")")

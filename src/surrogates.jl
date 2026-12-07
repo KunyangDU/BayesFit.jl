@@ -74,6 +74,8 @@ function fit_surrogate(::Type{KrigingModel}, X::Vector{Vector{Float64}},
     ys = (y .- mean_y) ./ std_y
 
     if theta === nothing
+        optimize_theta === false && throw(ArgumentError(
+            "fit_surrogate(KrigingModel): optimize_theta = false requires an explicit theta"))
         model = Surrogates.Kriging(X, ys, zeros(d), ones(d); p=_shape(pv, d))
         return KrigingModel(model, mean_y, std_y, ys, pv, nothing, true)
     end

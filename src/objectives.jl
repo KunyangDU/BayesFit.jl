@@ -108,10 +108,10 @@ expensive_constraints(o::AbstractObjective) = ExpensiveConstraint[]
 expensive_constraints(o::FunctionObjective) = o.expensive
 expensive_constraints(o::ResponseObjective) = o.expensive
 
-"Violations of all expensive constraints at `θ`."
-function constraint_violations(o::AbstractObjective, θ)
+"Violations of all expensive constraints at `θ` (given the forward output, if any)."
+function constraint_violations(o::AbstractObjective, θ, output=nothing)
     cs = expensive_constraints(o)
-    return [violation(c, θ) for c in cs]
+    return [violation(c, θ, output) for c in cs]
 end
 
 # ── evaluation ─────────────────────────────────────────────────────────────
@@ -157,5 +157,6 @@ function evaluate(o::ResponseObjective, θ::AbstractVector{<:Real})
         push!(losses, value)
     end
     isempty(losses) && return EvaluationResult(o.failure_value, :invalid, last_output)
-    return EvaluationResult(mean(losses), :ok, last_output, constraint_violations(o, θ))
+    return EvaluationResult(mean(losses), :ok, last_output,
+        constraint_violations(o, θ, last_output))
 end

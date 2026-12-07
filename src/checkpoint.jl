@@ -6,7 +6,11 @@
     Checkpoint
 
 The parsed content of a checkpoint CSV file written by [`BayesOptimizer`](@ref).
-Columns: `iteration, phase, <parameter names...>, value, status, elapsed`.
+Columns: `iteration, phase, <parameter names...>, value, status, elapsed[, constraints]`.
+
+`constraints` holds the violations of the expensive constraints (`;`-separated). Files
+written before this column existed still parse; their rows report an empty vector, which
+means "unknown", not "feasible".
 """
 struct Checkpoint
     names::Vector{String}
@@ -15,6 +19,14 @@ struct Checkpoint
     theta::Vector{Vector{Float64}}
     value::Vector{Float64}
     status::Vector{String}
+    constraints::Vector{Vector{Float64}}
+end
+
+"Column layout of a checkpoint header: (first parameter index, has a constraints column)."
+function _layout(header::Vector{<:AbstractString})
+    length(header) >= 6 || throw(ArgumentError("BayesFit: malformed checkpoint header"))
+    has_constraints = strip(header[end]) == "constraints"
+    return (has_constraints, has_constraints ? length(header) - 4 : length(header) - 3)
 end
 
 Base.length(c::Checkpoint) = length(c.value)
@@ -27,9 +39,8 @@ function checkpoint_names(path::AbstractString)
     lines = readlines(path)
     isempty(lines) && throw(ArgumentError("BayesFit: checkpoint file $path is empty"))
     header = split(lines[1], ',')
-    length(header) >= 6 ||
-        throw(ArgumentError("BayesFit: malformed checkpoint header in $path"))
-    return String.(strip.(header[3:(end - 3)]))
+    _, last_param = _layout(header)
+    return String.(strip.(header[3:last_param]))
 end
 
 """
@@ -42,34 +53,42 @@ function read_checkpoint(path::AbstractString)
     lines = readlines(path)
     isempty(lines) && throw(ArgumentError("BayesFit: checkpoint file $path is empty"))
     header = split(lines[1], ',')
-    length(header) >= 6 ||
-        throw(ArgumentError("BayesFit: malformed checkpoint header in $path"))
-    names = String.(strip.(header[3:(end - 3)]))
+    has_constraints, last_param = _layout(header)
+    names = String.(strip.(header[3:last_param]))
 
     iteration = Int[]
     phase = Int[]
     theta = Vector{Float64}[]
     value = Float64[]
     status = String[]
+    constraints = Vector{Float64}[]
+    n = length(header)
     for line in lines[2:end]
         isempty(strip(line)) && continue
         parts = split(line, ',')
-        length(parts) == length(header) ||
+        length(parts) == n ||
             throw(ArgumentError("BayesFit: malformed checkpoint row in $path: $(strip(line))"))
-        θ = tryparse.(Float64, strip.(parts[3:(end - 3)]))
-        v = tryparse(Float64, strip(parts[end - 2]))
+        θ = tryparse.(Float64, strip.(parts[3:last_param]))
+        v = tryparse(Float64, strip(parts[n - (has_constraints ? 3 : 2)]))
         (any(isnothing, θ) || v === nothing) && continue
         push!(iteration, something(tryparse(Int, strip(parts[1])), 0))
         push!(phase, something(tryparse(Int, strip(parts[2])), 0))
         push!(theta, Vector{Float64}(θ))
         push!(value, v)
-        push!(status, String(strip(parts[end - 1])))
+        push!(status, String(strip(parts[n - (has_constraints ? 2 : 1)])))
+        violations = Float64[]
+        if has_constraints
+            raw = strip(parts[n])
+            isempty(raw) || append!(violations,
+                something.(tryparse.(Float64, strip.(split(raw, ';'))), NaN))
+        end
+        push!(constraints, violations)
     end
-    return Checkpoint(names, iteration, phase, theta, value, status)
+    return Checkpoint(names, iteration, phase, theta, value, status, constraints)
 end
 
 """
-    resume(path; names = nothing, statuses = ("ok", "warm")) -> Vector{Tuple{Vector{Float64}, Float64}}
+    resume(path; names = nothing, statuses = ("ok", "warm"), with_constraints = false)
 
 Read a checkpoint and return the `(θ, value)` pairs suitable for the `warm_start`
 keyword of [`OptimizationStrategy`](@ref), so that a run continues from where it
@@ -79,19 +98,30 @@ Only successful rows are returned by default (`ok` from the optimization loop, `
 from injected warm-start points). If `names` is given, the checkpoint columns are
 checked against it, which catches the usual mistake of resuming into a different search
 space.
+
+With `with_constraints = true` each row is `(θ, value, constraint_violations)`; an empty
+violation vector means the file predates constraint recording, i.e. **unknown**, and such
+points are not treated as feasible by `best`.
+
+```julia
+rows = resume(path; names = parameter_names(space), with_constraints = true)
+strategy = OptimizationStrategy(...; warm_start = rows)
+```
 """
 function resume(path::AbstractString; names::Union{Nothing,Vector{Symbol}}=nothing,
-    statuses::Tuple{Vararg{String}}=("ok", "warm"))
+    statuses::Tuple{Vararg{String}}=("ok", "warm"), with_constraints::Bool=false)
     checkpoint = read_checkpoint(path)
     if names !== nothing
         expected = String.(string.(names))
         checkpoint.names == expected || throw(ArgumentError(
             "BayesFit: checkpoint columns $(checkpoint.names) do not match the search space $(expected)"))
     end
-    rows = Tuple{Vector{Float64},Float64}[]
+    rows = Tuple[]
     for i in eachindex(checkpoint.value)
         checkpoint.status[i] in statuses || continue
-        push!(rows, (checkpoint.theta[i], checkpoint.value[i]))
+        push!(rows, with_constraints ?
+              (checkpoint.theta[i], checkpoint.value[i], checkpoint.constraints[i]) :
+              (checkpoint.theta[i], checkpoint.value[i]))
     end
     return rows
 end
@@ -99,16 +129,18 @@ end
 # ── internal writer ────────────────────────────────────────────────────────
 _checkpoint_header(space::ParameterSpace) =
     join(vcat("iteration", "phase", string.(parameter_names(space)), "value", "status",
-        "elapsed"), ",")
+        "elapsed", "constraints"), ",")
 
 function _write_checkpoint_line!(path::AbstractString, iteration::Int, phase::Int,
-    θ::Vector{Float64}, value::Float64, status::AbstractString, elapsed::Float64)
+    θ::Vector{Float64}, value::Float64, status::AbstractString, elapsed::Float64,
+    constraints::AbstractVector{<:Real}=Float64[])
     open(path, "a") do io
         print(io, iteration, ",", phase, ",")
         for v in θ
             @printf(io, "%.10g,", v)
         end
-        @printf(io, "%.10g,%s,%.3f\n", value, status, elapsed)
+        @printf(io, "%.10g,%s,%.3f,", value, status, elapsed)
+        println(io, join((@sprintf("%.6g", c) for c in constraints), ";"))
     end
     return nothing
 end

@@ -32,7 +32,7 @@ How to spend the evaluation budget.
   * `initial_design` — number of space-filling points evaluated before the first phase.
   * `pool_size` — number of candidate points scored per iteration.
   * `checkpoint` — optional CSV path; one line is appended after every evaluation.
-  * `warm_start` — `(θ, value)` pairs injected as known observations (see
+  * `warm_start` — `(θ, value)` or `(θ, value, constraint_violations)` tuples injected as known observations (see
     [`resume`](@ref)); they count toward the budget.
   * `surrogate_options` — keyword arguments for the surrogate, e.g. `(p = 1.0,)` for
     [`KrigingModel`](@ref).
@@ -52,7 +52,7 @@ struct OptimizationStrategy{S<:AbstractSurrogateModel}
     checkpoint::Union{Nothing,String}
     verbose::Bool
     keep_outputs::Bool
-    warm_start::Vector{Tuple{Vector{Float64},Float64}}
+    warm_start::Vector{Tuple}
     surrogate_options::NamedTuple
     dedup_tolerance::Float64
     batch_min_distance::Float64
@@ -64,7 +64,7 @@ struct OptimizationStrategy{S<:AbstractSurrogateModel}
         initial_design::Integer=8, seed::Integer=1, pool_size::Integer=4096,
         checkpoint::Union{Nothing,AbstractString}=nothing, verbose::Bool=true,
         keep_outputs::Bool=false,
-        warm_start::AbstractVector=Tuple{Vector{Float64},Float64}[],
+        warm_start::AbstractVector=Tuple[],
         surrogate_options::NamedTuple=NamedTuple(),
         dedup_tolerance::Real=1.0e-8,
         batch_min_distance::Real=0.05,
@@ -74,11 +74,14 @@ struct OptimizationStrategy{S<:AbstractSurrogateModel}
         local_starts::Integer=8) where {S<:AbstractSurrogateModel}
         isempty(phases) && throw(ArgumentError("OptimizationStrategy needs at least one phase"))
         initial_design >= 1 || throw(ArgumentError("initial_design must be >= 1"))
-        warm = Tuple{Vector{Float64},Float64}[]
+        warm = Tuple[]
         for t in warm_start
-            (t isa Tuple && length(t) == 2 && t[1] isa AbstractVector && t[2] isa Real) ||
-                throw(ArgumentError("warm_start entries must be (θ::AbstractVector, value::Real) tuples"))
-            push!(warm, (float.(t[1]), float(t[2])))
+            (t isa Tuple && (length(t) == 2 || length(t) == 3) &&
+             t[1] isa AbstractVector && t[2] isa Real) ||
+                throw(ArgumentError("warm_start entries must be (θ, value) or " *
+                                    "(θ, value, constraint_violations) tuples"))
+            push!(warm, length(t) == 2 ? (float.(t[1]), float(t[2])) :
+                        (float.(t[1]), float(t[2]), collect(Float64, t[3])))
         end
         dedup_tolerance >= 0 || throw(ArgumentError("dedup_tolerance must be >= 0"))
         max_time === nothing || max_time > 0 || throw(ArgumentError("max_time must be > 0"))

@@ -75,7 +75,7 @@ function residuals(::AbstractLoss, r::ScalarResponse, prediction::AbstractVector
     pi = prediction[1]
     (isfinite(yi) && isfinite(pi)) || return [NaN]
     scale = r.style === :relative ? abs(yi) :
-            r.style === :sigma ? r.sigma : abs(yi)
+            r.style === :sigma ? r.sigma : 1.0        # :absolute = natural units
     abs(scale) < 1.0e-300 && return [NaN]
     d = yi - pi
     return [(r.sense === :equal ? d :
@@ -89,7 +89,7 @@ function _response_loss(r::CurveResponse, prediction::AbstractVector{<:Real})
     if r.covariance !== nothing
         idx = [i for i in eachindex(r.y) if isfinite(r.y[i]) && isfinite(prediction[i])]
         n = length(idx)
-        n == 0 && return 0.0
+        n == 0 && return NaN
         diff = [r.y[i] - prediction[i] for i in idx]
         F = cholesky(Symmetric(r.covariance[idx, idx]); check=false)
         issuccess(F) || throw(ArgumentError("CurveResponse($(r.name)): covariance sub-block is not positive definite"))
@@ -104,13 +104,13 @@ function _response_loss(r::CurveResponse, prediction::AbstractVector{<:Real})
         rss += x * x
         n += 1
     end
-    return n == 0 ? 0.0 : rss / n
+    return n == 0 ? NaN : rss / n
 end
 
 function _response_loss(r::ScalarResponse, prediction::AbstractVector{<:Real})
     res = residuals(QuadraticLoss(:native), r, prediction)
     x = res[1]
-    return isfinite(x) ? x * x : 0.0
+    return isfinite(x) ? x * x : NaN
 end
 
 """
@@ -125,7 +125,9 @@ function loss(l::QuadraticLoss, responses::AbstractVector{<:AbstractResponse},
     total = 0.0
     weight_sum = 0.0
     for (r, p) in zip(responses, model_predictions)
-        total += r.weight * _response_loss(r, p)
+        part = _response_loss(r, p)
+        isnan(part) && return NaN          # a response with no usable point
+        total += r.weight * part
         weight_sum += r.weight
     end
     value = weight_sum > 0 ? total / weight_sum : total
