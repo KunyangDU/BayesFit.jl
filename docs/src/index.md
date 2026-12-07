@@ -23,7 +23,11 @@ split into [`Phase`](@ref) objects so that exploration can be scheduled explicit
 AbstractParameter
 FixedParameter
 FreeParameter
+IntegerParameter
+CategoricalParameter
 parameter
+integer_parameter
+categorical_parameter
 ParameterSpace
 to_unit
 from_unit
@@ -70,7 +74,9 @@ residuals
 ```@docs
 FeasibilityConstraint
 ValidityConstraint
+ExpensiveConstraint
 satisfied
+violation
 ```
 
 ## Objectives
@@ -108,6 +114,17 @@ Checkpoint
 checkpoint_names
 read_checkpoint
 resume
+```
+
+## Posterior slices and JLD2 persistence
+
+```@docs
+posterior_grid
+posterior_to_matrix
+save_object
+load_object
+save_result
+load_result
 ```
 
 ## Results

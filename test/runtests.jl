@@ -9,4 +9,5 @@ using BayesFit
     include("test_optimizer.jl")
     include("test_constraints.jl")
     include("test_checkpoint.jl")
+    include("test_advanced.jl")
 end

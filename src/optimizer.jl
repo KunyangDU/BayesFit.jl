@@ -58,6 +58,8 @@ struct OptimizationStrategy{S<:AbstractSurrogateModel}
     batch_min_distance::Float64
     max_time::Union{Nothing,Float64}
     on_evaluate::Union{Nothing,Function}
+    local_refine::Bool
+    local_starts::Int
     function OptimizationStrategy(surrogate::Type{S}, phases::AbstractVector{Phase};
         initial_design::Integer=8, seed::Integer=1, pool_size::Integer=4096,
         checkpoint::Union{Nothing,AbstractString}=nothing, verbose::Bool=true,
@@ -67,7 +69,9 @@ struct OptimizationStrategy{S<:AbstractSurrogateModel}
         dedup_tolerance::Real=1.0e-8,
         batch_min_distance::Real=0.05,
         max_time::Union{Nothing,Real}=nothing,
-        on_evaluate::Union{Nothing,Function}=nothing) where {S<:AbstractSurrogateModel}
+        on_evaluate::Union{Nothing,Function}=nothing,
+        local_refine::Bool=false,
+        local_starts::Integer=8) where {S<:AbstractSurrogateModel}
         isempty(phases) && throw(ArgumentError("OptimizationStrategy needs at least one phase"))
         initial_design >= 1 || throw(ArgumentError("initial_design must be >= 1"))
         warm = Tuple{Vector{Float64},Float64}[]
@@ -81,7 +85,8 @@ struct OptimizationStrategy{S<:AbstractSurrogateModel}
         new{S}(surrogate, collect(phases), Int(initial_design), Int(seed), Int(pool_size),
             checkpoint === nothing ? nothing : String(checkpoint), verbose, keep_outputs, warm,
             surrogate_options, float(dedup_tolerance), float(batch_min_distance),
-            max_time === nothing ? nothing : float(max_time), on_evaluate)
+            max_time === nothing ? nothing : float(max_time), on_evaluate,
+            local_refine, Int(local_starts))
     end
 end
 
@@ -106,7 +111,13 @@ struct Observation
     status::Symbol
     seconds::Float64
     output::Any
+    constraints::Vector{Float64}     # expensive-constraint violations (empty if unused)
 end
+
+"Backwards-compatible constructor without the constraint vector."
+Observation(iteration::Int, phase::Int, u::Vector{Float64}, theta::Vector{Float64},
+    value::Float64, status::Symbol, seconds::Float64, output) =
+    Observation(iteration, phase, u, theta, value, status, seconds, output, Float64[])
 
 Base.show(io::IO, o::Observation) =
     print(io, "Observation(#", o.iteration, ", ", o.status, ", value=", o.value, ")")
@@ -167,16 +178,17 @@ Base.show(io::IO, opt::BayesOptimizer) = print(io, "BayesOptimizer(", opt.strate
 
 observations(opt::BayesOptimizer) = opt.observations
 
-"The best successful observation so far (or `nothing`)."
+"The best successful observation so far (or `nothing`).
+
+When expensive constraints are in use, observations that violate them are not candidates
+(unless nothing feasible has been seen yet)."
 function best(opt::BayesOptimizer)
-    best_obs = nothing
-    for o in opt.observations
-        o.status === :ok || continue
-        if best_obs === nothing || o.value < best_obs.value
-            best_obs = o
-        end
-    end
-    return best_obs
+    successful = [o for o in opt.observations if o.status === :ok]
+    isempty(successful) && return nothing
+    feasible = [o for o in successful
+                if isempty(o.constraints) || all(o.constraints .<= 0)]
+    pool = isempty(feasible) ? successful : feasible
+    return pool[argmin([o.value for o in pool])]
 end
 
 "Phase index for the `position`-th proposal (1-based overall)."
@@ -280,19 +292,111 @@ function _propose_one!(opt::BayesOptimizer, acquisition::AbstractAcquisition,
     sigma_ref = median(sigmas)
     dmin_ref = median(dmin)
 
-    best_score = -Inf
-    best_u = feasible_pool[1]
+    constraint_models = _constraint_surrogates(opt)
+    # with expensive constraints the incumbent must be a *feasible* observation,
+    # otherwise EI keeps chasing an infeasible point that the constraints forbid
+    fmin_eff = fmin
+    if constraint_models !== nothing
+        feasible_values = [o.value for o in opt.observations
+                           if o.status === :ok && !isempty(o.constraints) &&
+                              all(o.constraints .<= 0)]
+        isempty(feasible_values) || (fmin_eff = minimum(feasible_values))
+    end
+    scores = Vector{Float64}(undef, length(feasible_pool))
     for (j, u) in enumerate(feasible_pool)
         μ, σ = predicted[j]
-        ctx = PoolContext(fmin, length(feasible_pool) == 1 ? σ : sigma_ref, dmin[j],
+        ctx = PoolContext(fmin_eff, length(feasible_pool) == 1 ? σ : sigma_ref, dmin[j],
             length(feasible_pool) == 1 ? dmin[j] : dmin_ref)
-        s = score(acquisition, μ, σ, ctx)
-        if s > best_score
-            best_score = s
-            best_u = u
+        scores[j] = score(acquisition, μ, σ, ctx) *
+                    _feasibility_probability(constraint_models, u)
+    end
+    if constraint_models !== nothing && maximum(scores) <= 0.0
+        # everything looks infeasible: fall back to the unconstrained ranking
+        for (j, u) in enumerate(feasible_pool)
+            μ, σ = predicted[j]
+            ctx = PoolContext(fmin, length(feasible_pool) == 1 ? σ : sigma_ref, dmin[j],
+                length(feasible_pool) == 1 ? dmin[j] : dmin_ref)
+            scores[j] = score(acquisition, μ, σ, ctx)
+        end
+    end
+    order = sortperm(scores; rev=true)
+    best_u = feasible_pool[order[1]]
+    opt.strategy.local_refine || return best_u
+
+    # local refinement of the acquisition around the best pool candidates
+    best_value = scores[order[1]]
+    n_starts = min(opt.strategy.local_starts, length(order))
+    for k in 1:n_starts
+        u0 = feasible_pool[order[k]]
+        u, v = _pattern_search(x -> _acquisition_at(opt, surrogate, acquisition, x,
+                evaluated, proposed, fmin, sigma_ref, dmin_ref, constraint_models),
+            copy(u0); step=0.08, tolerance=1e-3, max_iterations=80)
+        if v > best_value && all(isfinite, u)
+            best_value = v
+            best_u = clamp.(u, 0.0, 1.0)
         end
     end
     return best_u
+end
+
+"""
+    _constraint_surrogates(opt)
+
+Fit one surrogate per expensive constraint on the observations that carry constraint
+values. Returns `nothing` when constraints are unused or too few values are available.
+"""
+function _constraint_surrogates(opt::BayesOptimizer)
+    cs = expensive_constraints(opt.objective)
+    isempty(cs) && return nothing
+    usable = [o for o in opt.observations
+              if o.status === :ok && length(o.constraints) == length(cs)]
+    length(usable) >= 3 || return nothing
+    X = [o.u for o in usable]
+    models = Any[]
+    for k in eachindex(cs)
+        yc = [o.constraints[k] for o in usable]
+        (maximum(yc) - minimum(yc)) < 1.0e-12 && (yc = yc .+ 1.0e-9 .* (1:length(yc)))
+        push!(models, fit_surrogate(opt.strategy.surrogate, X, yc; rng=opt.rng,
+            opt.strategy.surrogate_options...))
+    end
+    return models
+end
+
+"Posterior probability that all expensive constraints hold at `u`."
+function _feasibility_probability(models, u::Vector{Float64})
+    models === nothing && return 1.0
+    p = 1.0
+    for m in models
+        μ, σ = predict(m, u)
+        p *= normal_cdf(-μ / max(σ, 1.0e-12))
+    end
+    return clamp(p, 0.0, 1.0)
+end
+
+"""
+    _acquisition_at(opt, surrogate, acquisition, u, evaluated, proposed, fmin, σref, dref)
+
+Acquisition value at an arbitrary unit-cube point, respecting feasibility and both
+spacing rules. Returns `-Inf` for points that must not be proposed.
+"""
+function _acquisition_at(opt::BayesOptimizer, surrogate, acquisition::AbstractAcquisition,
+    u::Vector{Float64}, evaluated::Vector{Vector{Float64}},
+    proposed::Vector{Vector{Float64}}, fmin::Float64, σref::Float64, dref::Float64,
+    constraint_models=nothing)
+    uc = clamp.(u, 0.0, 1.0)
+    is_feasible(opt.objective, from_unit(opt.space, uc)) || return -Inf
+    tol = opt.strategy.dedup_tolerance
+    if tol > 0 && any(x -> sqrt(sum(abs2, uc .- x)) <= tol, evaluated)
+        return -Inf
+    end
+    if any(x -> sqrt(sum(abs2, uc .- x)) <= opt.strategy.batch_min_distance, proposed)
+        return -Inf
+    end
+    μ, σ = predict(surrogate, uc)
+    dmin = isempty(evaluated) ? 1.0 :
+           minimum(sqrt(sum(abs2, uc .- x)) for x in evaluated)
+    return score(acquisition, μ, σ, PoolContext(fmin, σref, dmin, dref)) *
+           _feasibility_probability(constraint_models, uc)
 end
 
 """
@@ -374,7 +478,8 @@ function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::Evaluati
     elapsed = time() - opt.started_at
     observation = Observation(length(opt.observations) + 1, current_phase(opt), copy(u),
         float.(θ), result.value, result.status, 0.0,
-        opt.strategy.keep_outputs ? result.output : nothing)
+        opt.strategy.keep_outputs ? result.output : nothing,
+        collect(Float64, result.constraints))
     push!(opt.observations, observation)
     result.status === :ok && (opt.cache[Tuple(round.(Int, u .* 1.0e6))] = result.value)
 
@@ -398,8 +503,9 @@ Convenience wrapper for remote/asynchronous workflows where the value comes back
 plain number (e.g. from a cluster worker) instead of an [`EvaluationResult`](@ref).
 """
 tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, value::Real;
-    status::Symbol=isfinite(value) ? :ok : :invalid) =
-    tell!(opt, θ, EvaluationResult(float(value), status, nothing))
+    status::Symbol=isfinite(value) ? :ok : :invalid,
+    constraints::AbstractVector{<:Real}=Float64[]) =
+    tell!(opt, θ, EvaluationResult(float(value), status, nothing, collect(Float64, constraints)))
 
 """
     run!(optimizer) -> OptimizationResult
@@ -453,7 +559,11 @@ function run_batched!(opt::BayesOptimizer; batch::Integer=4, evaluator::Function
         length(values) == length(pts) || throw(DimensionMismatch(
             "run_batched!: evaluator returned $(length(values)) values for $(length(pts)) points"))
         for (θ, v) in zip(pts, values)
-            tell!(opt, θ, v)
+            if v isa Tuple
+                tell!(opt, θ, float(v[1]); constraints=collect(Float64, v[2]))
+            else
+                tell!(opt, θ, float(v))
+            end
         end
         on_wave === nothing || on_wave(opt, wave, pts, values)
         if opt.strategy.max_time !== nothing && time() - opt.started_at >= opt.strategy.max_time

@@ -44,6 +44,8 @@ strategy = OptimizationStrategy(
     initial_design = 8,
     seed = 1,
     checkpoint = "runs/trial.csv",
+    local_refine = true,            # refine the acquisition locally (d >= 6)
+    surrogate_options = (p = 1.0,), # Kriging roughness
 )
 
 objective = FunctionObjective(θ -> (θ[1] - 0.3)^2 + (log10(θ[2]))^2)
@@ -164,17 +166,19 @@ back to random search.
 | type / function | role |
 | --- | --- |
 | `parameter`, `ParameterSpace` | search space; `FreeParameter` / `FixedParameter` |
+| `integer_parameter`, `categorical_parameter` | integer and categorical coordinates |
 | `to_unit`, `from_unit` | physical ↔ unit-cube coordinates |
 | `AbstractSurrogateModel`, `KrigingModel`, `GaussianProcessModel`, `fit_surrogate`, `predict` | surrogate models |
 | `AbstractAcquisition`, `ExpectedImprovement`, `ExpectedImprovementPlus`, `UpperConfidenceBound`, `ProbabilityOfImprovement`, `score` | acquisition functions |
 | `AbstractResponse`, `CurveResponse`, `ScalarResponse` | reference data |
 | `AbstractLoss`, `QuadraticLoss`, `loss`, `residuals` | how residuals are aggregated |
-| `AbstractConstraint`, `FeasibilityConstraint`, `ValidityConstraint` | constraints |
+| `AbstractConstraint`, `FeasibilityConstraint`, `ValidityConstraint`, `ExpensiveConstraint` | constraints (pre-filter / post-check / learnt by constrained EI) |
 | `AbstractObjective`, `FunctionObjective`, `ResponseObjective`, `evaluate` | what is minimized |
 | `Phase`, `OptimizationStrategy` | budget schedule |
 | `BayesOptimizer`, `ask!`, `tell!`, `run!` | the optimizer object |
 | `OptimizationResult`, `best_parameters`, `best_value`, `history_table`, `write_history` | results |
 | `Checkpoint`, `read_checkpoint`, `resume`, `checkpoint_names` | checkpoint files and resuming |
+| `posterior_grid`, `save_object`, `load_object`, `save_result`, `load_result` | posterior slices and JLD2 persistence |
 | `optimize`, `fit` | one-shot entry points |
 
 ## Design notes

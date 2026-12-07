@@ -1,7 +1,7 @@
 name = "BayesFit"
 uuid = "0170407d-7f82-43bf-87fa-cb9c36abd487"
 authors = ["ducron <dukunyang2003@gmail.com>"]
-version = "0.1.0"
+version = "0.2.0"
 
 [deps]
 JLD2 = "033835bb-8acc-5ee8-8aae-3f567f8a3819"

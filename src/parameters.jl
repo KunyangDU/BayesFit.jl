@@ -45,17 +45,64 @@ struct FreeParameter <: AbstractParameter
 end
 
 """
+    IntegerParameter(name, lower, upper)
+
+An integer parameter searched over `lower:upper`. It occupies one coordinate of the unit
+cube, and is rounded on the way back, so the search is continuous but the evaluated point
+is always an integer.
+"""
+struct IntegerParameter <: AbstractParameter
+    name::Symbol
+    lower::Int
+    upper::Int
+    function IntegerParameter(name::Symbol, lower::Integer, upper::Integer)
+        upper > lower || throw(ArgumentError("IntegerParameter($name): upper must be > lower"))
+        new(Symbol(name), Int(lower), Int(upper))
+    end
+end
+
+"""
+    CategoricalParameter(name, levels)
+
+A categorical parameter with `length(levels)` unordered options. It occupies one
+coordinate of the unit cube and is reported in `θ` as a **1-based index**
+(`θ[i] ∈ 1:length(levels)`); the forward model looks the value up in `levels`.
+
+The surrogate sees the levels as an ordered, equally spaced axis, which is a modelling
+choice rather than a statement about the problem: with few levels and expensive
+evaluations it is usually better to run one optimization per level (or per combination)
+and compare the results.
+"""
+struct CategoricalParameter <: AbstractParameter
+    name::Symbol
+    levels::Vector{Any}
+    function CategoricalParameter(name::Symbol, levels::AbstractVector)
+        length(levels) >= 2 ||
+            throw(ArgumentError("CategoricalParameter($name): need at least two levels"))
+        new(Symbol(name), collect(levels))
+    end
+end
+
+"""
     parameter(name, value) -> FixedParameter
     parameter(name, lower, upper; scale = :linear) -> FreeParameter
+    integer_parameter(name, lower, upper) -> IntegerParameter
+    categorical_parameter(name, levels) -> CategoricalParameter
 
-Convenience constructors for the two parameter types.
+Convenience constructors for the parameter types.
 """
 parameter(name::Symbol, value::Real) = FixedParameter(Symbol(name), float(value))
 parameter(name::Symbol, lower::Real, upper::Real; scale::Symbol=:linear) =
     FreeParameter(Symbol(name), lower, upper; scale=scale)
+integer_parameter(name::Symbol, lower::Integer, upper::Integer) =
+    IntegerParameter(Symbol(name), lower, upper)
+categorical_parameter(name::Symbol, levels::AbstractVector) =
+    CategoricalParameter(Symbol(name), levels)
 
 is_free(::FixedParameter) = false
 is_free(::FreeParameter) = true
+is_free(::IntegerParameter) = true
+is_free(::CategoricalParameter) = true
 
 """
     ParameterSpace(ps::AbstractParameter...)
@@ -84,6 +131,10 @@ function Base.show(io::IO, space::ParameterSpace)
         if p isa FreeParameter
             push!(parts, string(p.name, " ∈ [", p.lower, ", ", p.upper,
                 p.scale === :log ? "] (log)" : "]"))
+        elseif p isa IntegerParameter
+            push!(parts, string(p.name, " ∈ ", p.lower, ":", p.upper, " (int)"))
+        elseif p isa CategoricalParameter
+            push!(parts, string(p.name, " ∈ {", join(p.levels, ", "), "}"))
         else
             push!(parts, string(p.name, " = ", p.value))
         end
@@ -100,13 +151,25 @@ parameter_names(space::ParameterSpace) = [p.name for p in space.parameters]
 "The free parameters."
 free_parameters(space::ParameterSpace) = [space.parameters[i] for i in space.free_indices]
 
-"Lower/upper bounds of the free parameters."
+"Lower/upper bounds of the free parameters (categorical ones report `1 … length(levels)`)."
 function bounds(space::ParameterSpace)
     fps = free_parameters(space)
-    return ([p.lower for p in fps], [p.upper for p in fps])
+    lower = [p isa FreeParameter ? p.lower : p isa IntegerParameter ? p.lower : 1.0 for p in fps]
+    upper = [p isa FreeParameter ? p.upper : p isa IntegerParameter ? p.upper : length(p.levels) for p in fps]
+    return (Float64.(lower), Float64.(upper))
 end
 
 # ── coordinate transforms ───────────────────────────────────────────────────
+"The unit-cube coordinate of an integer parameter value."
+to_unit(p::IntegerParameter, θ::Real) =
+    clamp((θ - p.lower) / (p.upper - p.lower), 0.0, 1.0)
+
+"The unit-cube coordinate of a categorical parameter value (its 1-based index)."
+function to_unit(p::CategoricalParameter, θ::Real)
+    length(p.levels) == 1 && return 0.5
+    return clamp((θ - 1) / (length(p.levels) - 1), 0.0, 1.0)
+end
+
 "The unit-cube coordinate of a free parameter value."
 function to_unit(p::FreeParameter, θ::Real)
     t = p.scale === :log ? (log(θ) - log(p.lower)) / (log(p.upper) - log(p.lower)) :
@@ -120,6 +183,13 @@ function from_unit(p::FreeParameter, u::Real)
     return p.scale === :log ? exp(log(p.lower) + t * (log(p.upper) - log(p.lower))) :
         p.lower + t * (p.upper - p.lower)
 end
+
+from_unit(p::IntegerParameter, u::Real) =
+    float(clamp(round(Int, p.lower + clamp(u, 0.0, 1.0) * (p.upper - p.lower)), p.lower, p.upper))
+
+"1-based level index for a categorical parameter."
+from_unit(p::CategoricalParameter, u::Real) =
+    float(clamp(round(Int, 1 + clamp(u, 0.0, 1.0) * (length(p.levels) - 1)), 1, length(p.levels)))
 
 """
     to_unit(space, θ) -> Vector{Float64}
@@ -143,4 +213,4 @@ function from_unit(space::ParameterSpace, u::AbstractVector{<:Real})
 end
 
 isfree_fixed_value(p::FixedParameter) = p.value
-isfree_fixed_value(::FreeParameter) = NaN
+isfree_fixed_value(::AbstractParameter) = NaN      # free / integer / categorical

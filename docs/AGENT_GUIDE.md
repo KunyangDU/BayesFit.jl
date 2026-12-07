@@ -3,8 +3,8 @@
 本文件写给"要调用这个库去完成一次拟合"的 agent。目标是：读完能立刻动手，
 并且知道哪些做法会静默出错。
 
-- 库代码：`src/`（11 个文件，无物理、无调度器依赖）
-- 测试：`test/`（214 个断言）
+- 库代码：`src/`（12 个文件，无物理、无调度器依赖）
+- 测试：`test/`（255 个断言）
 - 典型用例：昂贵（分钟~小时/次）、低维（2–6 维）、无梯度、基本确定性的黑箱优化
 
 ---
@@ -57,11 +57,12 @@
 | `acquisitions.jl` | `PoolContext`、EI / EI-plus / UCB / PI、`score` | 加采集函数 |
 | `responses.jl` | `CurveResponse` / `ScalarResponse`、`predictions` | 加数据类型（如二维 map） |
 | `losses.jl` | `QuadraticLoss`、`loss`、`residuals` | 加损失（χ²、Huber…） |
-| `constraints.jl` | `FeasibilityConstraint` / `ValidityConstraint`、`satisfied` | 加约束类型 |
+| `constraints.jl` | `FeasibilityConstraint` / `ValidityConstraint` / `ExpensiveConstraint`（cEI）、`satisfied` | 加约束类型 |
 | `objectives.jl` | `FunctionObjective` / `ResponseObjective`、`evaluate` | 加目标种类 |
 | `optimizer.jl` | `Phase`、`OptimizationStrategy`、`BayesOptimizer`、`ask!/tell!/run!/run_batched!`、`optimize`、`fit` | 加调度策略 |
 | `results.jl` | `OptimizationResult`、访问器、CSV 输出、`residuals` | 加报告 |
 | `checkpoint.jl` | `Checkpoint`、`read_checkpoint`、`resume` | 改文件格式 |
+| `io.jl` | `posterior_grid`、`save_object/load_object`、`save_result/load_result`（JLD2） | 改持久化格式 |
 
 依赖方向：`parameters → utils → surrogates/acquisitions/responses/losses/constraints →
 objectives → optimizer → results/checkpoint`。**物理代码永远不进这里。**
@@ -77,6 +78,10 @@ parameter(:J, 0.6, 1.4)                  # 自由参数
 parameter(:D, 32, 256; scale=:log)       # 对数坐标（要求 lower > 0）
 parameter(:Hz, 0.2)                      # 固定参数：lower == upper
 
+parameter(:D, 32, 128)                    # 见下：整型
+integer_parameter(:D, 32, 128)            # 整型参数（from_unit 四舍五入）
+categorical_parameter(:mode, ["ED","XTRG"])  # 类别参数（θ 里存 1-based 索引）
+
 space = ParameterSpace(parameter(:J, 0.6, 1.4), parameter(:Δ, 0.4, 1.2), parameter(:Hz, 0.2))
 dimension(space)          # 2（自由参数个数）
 parameter_names(space)    # [:J, :Δ, :Hz]
@@ -85,6 +90,10 @@ to_unit(space, θ) / from_unit(space, u)   # 物理 ↔ 单位立方（固定量
 ```
 
 **要点**：传给目标和正演的 `θ` 是**完整向量（含固定参数）**，顺序 = 声明顺序。
+
+整型/类别参数各占 **1 个坐标**：`from_unit` 对整型四舍五入、对类别取最近索引（1-based），
+所以 `forward` 里要自己查表：`mode = levels[round(Int, θ[3])]`。类别被当成等距有序轴，这是
+建模选择；类别少且评估贵时，更稳的做法是**按类别各跑一次 BO**。
 
 ### 3.2 响应（目标数据）
 
@@ -126,16 +135,30 @@ FeasibilityConstraint(:name, θ -> Bool 或 ≤0 的实数)     # 评估前，�
 ValidityConstraint(:name, out -> Bool 或 ≤0 的实数)      # 评估后，看输出
 ```
 
+### 3.4b 昂贵约束（cEI）
+
+```julia
+ExpensiveConstraint(:name, θ -> 违反量)     # ≤0 可行；在评估时才算（要跑一次求解）
+```
+值随评估一起返回（`EvaluationResult`/`tell!` 的 `constraints`），优化器额外拟合一个
+"违反量 GP"，把采集函数乘上可行概率 `Φ(-μ_g/σ_g)`。`run_batched!` 的 evaluator 可以返回
+`(value, constraints)` 元组。**没有约束值时该约束自动失效**。
+
+`best`/`best_parameters` 在存在昂贵约束时只挑可行点（全不可行时才回退到全部点）。
+
 ### 3.5 目标
 
 ```julia
-FunctionObjective(f; failure_value=1e6, feasible=[])
+FunctionObjective(f; failure_value=1e6, feasible=[], expensive=[], repeats=1)
 ResponseObjective(forward, responses, loss_function;
-                  feasible=[], validity=[], interpolation=:exact, failure_value=1e6)
+                  feasible=[], validity=[], interpolation=:exact,
+                  failure_value=1e6, expensive=[], repeats=1)
 ```
 
 `interpolation`：`:exact`（网格必须一致）、`:forward`（正演插到参考网格）、
 `:reference`（不动，调用方对齐）。
+
+`repeats=k`：同一点评估 k 次取均值（对付随机噪声；GP 本身假设近无噪）。
 
 ### 3.6 策略与优化器
 
@@ -145,7 +168,8 @@ OptimizationStrategy(surrogate, phases;
     initial_design=8, seed=1, pool_size=4096, checkpoint=nothing,
     verbose=true, keep_outputs=false, warm_start=[],
     surrogate_options=NamedTuple(), dedup_tolerance=1e-8, batch_min_distance=0.05,
-    max_time=nothing, on_evaluate=nothing)
+    max_time=nothing, on_evaluate=nothing,
+    local_refine=false, local_starts=8)
 
 BayesOptimizer(space, objective, strategy)
 ask!(opt)            -> Vector{Float64}          # 单点
@@ -169,7 +193,10 @@ fit(space, forward, responses;
     feasible=[], validity=[], interpolation=:exact, failure_value=1e6)
 ```
 
-### 3.8 结果与断点
+`local_refine=true`：候选池 top-k 再做采集函数的局部模式搜索（维度 6+ 建议开；
+2–3 维几乎无差别）。
+
+### 3.8 结果、后验与持久化
 
 ```julia
 res = fit(...)
@@ -180,6 +207,12 @@ history_table(res)     # 打印
 write_history(res, "h.csv")
 rows = residuals(res, ResponseObjective(forward, responses, loss))
 write_residuals("r.csv", rows)          # 需要 strategy.keep_outputs=true，否则会再跑一次正演
+
+# 后验地形（2D 切片）+ JLD2
+grid = posterior_grid(opt; dims=(1,2), n=50)     # (names, axis1, axis2, mean, std, fmin, best_u)
+save_object("runs/posterior.jld2", grid)
+save_result(res, "runs/result.jld2")            # 整个结果（含 observations）
+load_result("runs/result.jld2")
 
 # 断点
 cp = read_checkpoint("checkpoint.csv")       # Checkpoint（names/theta/value/status）
@@ -310,7 +343,8 @@ space = ParameterSpace(parameter(:J, 0.6, 1.4), parameter(:Δ, 0.4, 1.2), parame
 | 优化器一直探索不收敛 | `ExpectedImprovementPlus` 的 `exploration` 太大 | 降到 0.1，或加一个纯 `ExpectedImprovement` 阶段 |
 | 拟合面有折角/不光滑 | Kriging 默认 `p=2`（无限光滑） | `surrogate_options=(p=1.0,)` |
 | 结果随 `seed` 差很多 | 预算太小 / 目标多峰 | 加大 `initial_design`，或跑 2–3 个种子取最优 |
-| 维度 8+ 后明显退化 | 候选池随机撒点在高维无效 | 减少维度（绑定/固定参数）或分批 |
+| 维度 8+ 后明显退化 | 候选池随机撒点在高维无效 | `local_refine=true`；减少维度或分批 |
+| cEI 仍往不可行区跑 | 早期没有可行点，或约束值没返回 | 检查 `observations[i].constraints` 非空；给更多初始点 |
 
 ---
 

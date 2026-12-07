@@ -36,6 +36,7 @@ module BayesFit
 
 using LinearAlgebra
 using Printf
+using JLD2
 using Random
 using Statistics
 
@@ -52,10 +53,12 @@ include("objectives.jl")
 include("optimizer.jl")
 include("results.jl")
 include("checkpoint.jl")
+include("io.jl")
 
 export
     # parameters
-    AbstractParameter, FixedParameter, FreeParameter, ParameterSpace, parameter,
+    AbstractParameter, FixedParameter, FreeParameter, IntegerParameter,
+    CategoricalParameter, ParameterSpace, parameter, integer_parameter, categorical_parameter,
     is_free, dimension, parameter_names, free_parameters, to_unit, from_unit, bounds,
     # surrogates
     AbstractSurrogateModel, GaussianProcessModel, KrigingModel, fit_surrogate, predict,
@@ -67,7 +70,8 @@ export
     # losses
     AbstractLoss, QuadraticLoss, loss,
     # constraints
-    AbstractConstraint, FeasibilityConstraint, ValidityConstraint, satisfied,
+    AbstractConstraint, FeasibilityConstraint, ValidityConstraint, ExpensiveConstraint,
+    violation, satisfied,
     # objectives
     AbstractObjective, EvaluationResult, FunctionObjective, ResponseObjective, evaluate,
     is_feasible,
@@ -79,6 +83,8 @@ export
     write_residuals,
     # checkpoints
     Checkpoint, checkpoint_names, read_checkpoint, resume,
+    # persistence and diagnostics
+    save_object, load_object, save_result, load_result, posterior_grid, posterior_to_matrix,
     # convenience
     optimize, fit
 

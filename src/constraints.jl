@@ -43,6 +43,34 @@ struct ValidityConstraint <: AbstractConstraint
     predicate::Function
 end
 
+"""
+    ExpensiveConstraint(name, g)
+
+A constraint whose violation `g(θ)` is only known **after an evaluation**, and whose
+computation is not free (it folds into the same evaluation as the objective).
+
+The optimizer learns `g` with a second surrogate and multiplies the acquisition by the
+posterior probability of feasibility, so it starts steering away from infeasible regions
+instead of merely discarding what it happens to sample (that is what a
+[`ValidityConstraint`](@ref) does).
+
+The values must be returned with the evaluation: `EvaluationResult`/`tell!` accept a
+vector of constraint values, and `run_batched!` evaluators may return `(value, constraints)`
+tuples. When no values are available the constraint is simply inactive.
+"""
+struct ExpensiveConstraint <: AbstractConstraint
+    name::Symbol
+    g::Function
+end
+
+Base.show(io::IO, c::ExpensiveConstraint) = print(io, "ExpensiveConstraint(:", c.name, ")")
+
+"Violation of an expensive constraint, with `<= 0` meaning satisfied."
+function violation(c::ExpensiveConstraint, θ)
+    v = c.g(θ)
+    return v isa Bool ? (v ? 0.0 : 1.0) : float(v)
+end
+
 Base.show(io::IO, c::FeasibilityConstraint) = print(io, "FeasibilityConstraint(:", c.name, ")")
 Base.show(io::IO, c::ValidityConstraint) = print(io, "ValidityConstraint(:", c.name, ")")
 

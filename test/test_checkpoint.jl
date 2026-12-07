@@ -46,7 +46,8 @@
         res2 = optimize(space, FunctionObjective(quadratic),
             mkstrategy(path2, resumed, 4))
         @test res2.n_evaluations == 7
-        @test res2.best.value <= res1.best.value
+        # checkpoint 的数值按 10 位有效数字写入，续跑后会有 ~1e-10 的舍入差
+        @test res2.best.value <= res1.best.value + 1.0e-9
 
         cp2 = read_checkpoint(path2)
         @test length(cp2) == 7

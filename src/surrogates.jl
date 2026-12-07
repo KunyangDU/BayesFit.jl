@@ -85,20 +85,25 @@ end
 # ── fitting ────────────────────────────────────────────────────────────────
 function _gp_loglikelihood(h::Vector{Float64}, X::Vector{Vector{Float64}},
     y::Vector{Float64}, d::Int)
+    # hyperparameters: d length scales and a *relative* nugget; the signal variance is
+    # profiled out analytically (concentrated likelihood, as in DACE), which removes the
+    # classical degeneracy where ℓ → ∞ together with σf → ∞ drives the likelihood down
     ℓ = exp.(h[1:d])
-    σf = exp(h[d + 1])
-    σn = exp(h[d + 2])
-    (σf > 1.0e-6 && σn > 1.0e-12) || return Inf
+    ν = exp(h[d + 1])
+    all(l -> 1.0e-2 <= l <= 20.0, ℓ) || return Inf
+    (1.0e-8 <= ν <= 1.0e-1) || return Inf
     n = length(y)
-    K = matern52_matrix(X, ℓ) .* (σf * σf)
+    R = matern52_matrix(X, ℓ)
     @inbounds for i in 1:n
-        K[i, i] += σn * σn + 1.0e-10
+        R[i, i] += ν * ν + 1.0e-10
     end
-    F = cholesky(Symmetric(K); check=false)
+    F = cholesky(Symmetric(R); check=false)
     issuccess(F) || return Inf
     L = F.L
     α = L' \ (L \ y)
-    return 0.5 * dot(y, α) + sum(log.(diag(L))) + 0.5 * n * log(2π)
+    ŝ² = dot(y, α) / n
+    ŝ² > 1.0e-14 || return Inf
+    return 0.5 * n * log(ŝ²) + sum(log.(diag(L)))
 end
 
 function _pattern_search(f, x0::Vector{Float64}; step::Float64=0.4,
@@ -144,9 +149,9 @@ function fit_surrogate(::Type{GaussianProcessModel}, X::Vector{Vector{Float64}},
     best_h = Float64[]
     best_v = Inf
     for r in 0:restarts
-        h0 = r == 0 ? vcat(fill(log(0.3), d), log(1.0), log(1.0e-2)) :
-             vcat(fill(log(exp(randn(rng) * 0.8) * 0.4), d),
-            log(exp(randn(rng) * 0.5)), log(exp(randn(rng) * 1.5) * 1.0e-2))
+        h0 = r == 0 ? vcat(fill(log(0.3), d), log(1.0e-3)) :
+             vcat(fill(log(exp(randn(rng) * 0.9) * 0.4), d),
+            log(exp(randn(rng) * 1.5) * 1.0e-3))
         h, v = _pattern_search(h -> _gp_loglikelihood(h, X, ys, d), h0)
         if v < best_v
             best_v = v
@@ -155,15 +160,18 @@ function fit_surrogate(::Type{GaussianProcessModel}, X::Vector{Vector{Float64}},
     end
 
     ℓ = exp.(best_h[1:d])
-    σf = exp(best_h[d + 1])
-    σn = exp(best_h[d + 2])
-    K = matern52_matrix(X, ℓ) .* (σf * σf)
+    ν = exp(best_h[d + 1])
+    R = matern52_matrix(X, ℓ)
     @inbounds for i in 1:n
-        K[i, i] += σn * σn + 1.0e-10
+        R[i, i] += ν * ν + 1.0e-10
     end
-    F = cholesky(Symmetric(K))
+    F = cholesky(Symmetric(R))
     L = F.L
     α = L' \ (L \ ys)
+    σf = sqrt(max(dot(ys, α) / n, 1.0e-12))
+    σn = ν * σf
+    # store the factor of the *correlation* matrix R and its solution α = R⁻¹ys,
+    # so that predict() can compute μ = kᵀα and σ² = σf²(1 - kᵀR⁻¹k)
     return GaussianProcessModel(X, ys, mean_y, std_y, ℓ, σf, σn, L, α)
 end
 
@@ -203,8 +211,8 @@ function predict(m::GaussianProcessModel, x::Vector{Float64})
     k = [matern52(x, xi, m.lengthscales) for xi in m.X]
     v = m.chol \ k
     μ = dot(k, m.alpha)
-    σ2 = m.signal_variance^2 - dot(v, v)
-    return m.mean_y + m.std_y * μ, m.std_y * sqrt(max(σ2, 1.0e-12))
+    σ2 = m.signal_variance^2 * max(1.0 - dot(v, v), 1.0e-12)
+    return m.mean_y + m.std_y * μ, m.std_y * sqrt(σ2)
 end
 
 function predict(m::KrigingModel, x::Vector{Float64})
