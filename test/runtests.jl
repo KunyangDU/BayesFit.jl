@@ -11,5 +11,5 @@ using JLD2
     include("test_constraints.jl")
     include("test_checkpoint.jl")
     include("test_advanced.jl")
-    include("test_regressions.jl")
+    include("test_contracts.jl")
 end

@@ -71,7 +71,7 @@ myproject/
    `docs/src/index.md` 的 `@docs` 里出现。
 4. 改完跑 `julia --project=. -e 'using Pkg; Pkg.test()'`（当前 273 个断言），并更新
    `docs/AGENT_GUIDE.md` 里受影响的章节（尤其是失败模式表）。
-5. 版本号：新增能力走 minor（`0.2.0`），单纯修 bug 走 patch。
+5. 版本号：破坏性变更走 major，新增能力走 minor，修 bug 走 patch；变更写进 `CHANGELOG.md`。
 
 ## 三条最容易犯的错
 

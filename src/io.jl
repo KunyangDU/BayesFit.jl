@@ -44,7 +44,7 @@ explicit error instead of producing an inconsistent object.
 function load_result(path::AbstractString)
     isfile(path) || throw(ArgumentError("BayesFit: result file $path does not exist"))
     version = try
-        JLD2.jldopen(path, "r") do file
+        JLD2.jldopen(path, "r"; iotype = IOStream) do file
             haskey(file, "format_version") ? file["format_version"] : nothing
         end
     catch err
@@ -56,7 +56,7 @@ function load_result(path::AbstractString)
     version == RESULT_FORMAT_VERSION || throw(ArgumentError(
         "BayesFit: $path has result format $version, this version reads format " *
         "$RESULT_FORMAT_VERSION"))
-    payload = JLD2.jldopen(path, "r") do file
+    payload = JLD2.jldopen(path, "r"; iotype = IOStream) do file
         file["payload"]
     end
     return OptimizationResult(payload.space, payload.observations, payload.best,

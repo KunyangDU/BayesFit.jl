@@ -30,11 +30,27 @@ Base.length(c::Checkpoint) = length(c.value)
 Base.show(io::IO, c::Checkpoint) =
     print(io, "Checkpoint(", length(c), " rows, ", join(c.names, ", "), ")")
 
+"""
+    _load_single_object(path)
+
+Read the single object stored by `JLD2.save_object`. Uses `IOStream` instead of `JLD2`'s
+default memory map, which warns on filesystems that cannot map a file (and on files that
+were just renamed into place).
+"""
+function _load_single_object(path::AbstractString)
+    return JLD2.jldopen(path, "r"; iotype = IOStream) do file
+        all_keys = keys(file)
+        length(all_keys) == 1 || throw(ArgumentError(
+            "BayesFit: $path must contain exactly one stored object"))
+        file[all_keys[1]]
+    end
+end
+
 "Read the payload of a checkpoint file, or explain why it cannot be used."
 function _load_checkpoint_payload(path::AbstractString)
     isfile(path) || throw(ArgumentError("BayesFit: checkpoint file $path does not exist"))
     payload = try
-        JLD2.load_object(path)
+        _load_single_object(path)
     catch err
         throw(ArgumentError("BayesFit: $path is not a readable checkpoint ($err)"))
     end

@@ -1,4 +1,4 @@
-@testset "regressions from the 2026-12-07 review" begin
+@testset "evaluation contracts and edge cases" begin
     quadratic(θ) = (θ[1] - 0.3)^2 + (θ[2] - 0.7)^2
     space2 = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:y, 0.0, 1.0))
 
@@ -109,7 +109,7 @@
         @test resume(bare; with_constraints=true)[1][3] == Float64[]
     end
 
-    # ── eleventh review: result files check their format version ─────────
+    # ── result files check their format version ──────────
     @testset "result files carry a checked format version" begin
         dir = mktempdir()
         path = joinpath(dir, "r.jld2")
@@ -136,7 +136,7 @@
         @test_throws ArgumentError load_result(path)
     end
 
-    # ── tenth review: tolerance round trip and full-record warm comparison ─
+    # ── tolerance round trip and full-record warm comparison ─
     @testset "a tolerance match and its correction stay one record" begin
         dir = mktempdir()
         path = joinpath(dir, "cp.jld2")
@@ -187,7 +187,7 @@
         @test any(r -> r[1][1] ≈ 0.6, rows)
     end
 
-    # ── ninth review: same-path resume, conflicting ids, truncated rows ──
+    # ── same-path resume, conflicting ids, truncated rows ──
     @testset "same-path resume keeps the record identity" begin
         dir = mktempdir()
         path = joinpath(dir, "cp.csv")
@@ -255,7 +255,7 @@
         @test cp.phase[end] == 0
     end
 
-    # ── seventh review: physical identity, old ids, callbacks, phases ────
+    # ── physical identity, old ids, callbacks, phases ────
     @testset "dedupe uses the physical point" begin
         # only two Float64 values exist in this interval
         space = ParameterSpace(parameter(:x, 1.0, nextfloat(1.0)))
@@ -311,7 +311,7 @@
         @test [o.phase for o in observations(res)] == [0, 0, 1, 1, 1, 1]
     end
 
-    # ── sixth review: proposal identity, commit path, staging ────────────
+    # ── proposal identity, commit path, staging ────────────
     @testset "a proposal round-trips through ask!/tell!" begin
         # large offset, small span: the physical round trip must still identify the
         # proposal that was issued
@@ -418,7 +418,7 @@
         @test opt.pending[1][2] ≈ independent
     end
 
-    # ── fifth review: whole-batch validation, precedence, precision ──────
+    # ── whole-batch validation, precedence, precision ──────
     @testset "batch status errors write nothing" begin
         strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 3)];
             initial_design=2, seed=3, verbose=false)
@@ -496,7 +496,7 @@
         @test read(path, String) == before
     end
 
-    # ── fourth review: parameter vectors are validated before recording ──
+    # ── parameter vectors are validated before recording ──
     @testset "invalid parameter vectors are rejected" begin
         space_f = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:c, 3.0))
         strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
@@ -585,7 +585,7 @@
         @test isempty(opt.pending)                # and nothing is stuck in the queue
     end
 
-    # ── third review: matching, validation, checkpoints, refinement ──────
+    # ── matching, validation, checkpoints, refinement ──────
     @testset "proposal matching is per coordinate" begin
         # a narrow range must not be collapsed by a scale floor of 1
         narrow = ParameterSpace(parameter(:x, 1.0e-12, 2.0e-12))
@@ -667,7 +667,7 @@
         @test all(v -> v isa Vector{Float64}, seen_values)
     end
 
-    # ── second review: batch recovery in a non-unit range ────────────────
+    # ── batch recovery in a non-unit range ────────────────
     @testset "batch recovery" begin
         space_r = ParameterSpace(parameter(:x, 10.0, 20.0))
         strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
@@ -693,7 +693,7 @@
         @test isempty(observations(opt))
     end
 
-    # ── second review: duplicates across separate ask! calls ─────────────
+    # ── duplicates across separate ask! calls ─────────────
     @testset "cross-batch proposals" begin
         discrete = ParameterSpace(integer_parameter(:n, 1, 2))
         strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
@@ -704,7 +704,7 @@
         @test isempty(ask!(opt, 1))          # every discrete point is already pending
     end
 
-    # ── second review: a fixed 1e12 must not widen the tell! tolerance ───
+    # ── a fixed 1e12 must not widen the tell! tolerance ───
     @testset "mixed-scale matching" begin
         space_m = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:c, 1.0e12))
         strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
@@ -716,7 +716,7 @@
         @test observations(opt)[1].theta[1] ≈ 0.0
     end
 
-    # ── second review: a narrow continuous range is not "exhausted" ──────
+    # ── a narrow continuous range is not "exhausted" ──────
     @testset "narrow continuous range" begin
         narrow = ParameterSpace(parameter(:x, 1.0e-12, 2.0e-12))
         strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
@@ -726,7 +726,7 @@
         @test res.stop_reason === :budget
     end
 
-    # ── second review: posterior_grid needs two observations ─────────────
+    # ── posterior_grid needs two observations ─────────────
     @testset "posterior needs two samples" begin
         strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
             initial_design=1, seed=1, verbose=false)
@@ -735,7 +735,7 @@
         @test_throws Exception posterior_grid(opt)
     end
 
-    # ── second review: an old checkpoint is migrated before appending ────
+    # ── an old checkpoint is migrated before appending ────
     @testset "constraints from the forward output" begin
         space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
         responses = [CurveResponse(:c, [1.0, 2.0], [1.0, 2.0])]

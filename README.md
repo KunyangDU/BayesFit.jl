@@ -1,6 +1,6 @@
 # BayesFit
 
-[![Tests](https://img.shields.io/badge/tests-273%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-447%20passing-brightgreen)]()
 [![Julia](https://img.shields.io/badge/julia-%E2%89%A51.9-blue)]()
 
 A small Bayesian-optimization library for **expensive, low-dimensional, deterministic**
@@ -31,6 +31,7 @@ using BayesFit
 > | [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) | full agent guide: interfaces, four usage patterns, project layout, pre-flight checks, failure modes |
 > | `README.md` (this file) | installation and API overview |
 > | `docs/src/index.md` | API reference built by Documenter |
+> | [`CHANGELOG.md`](CHANGELOG.md) | release notes |
 
 ## Quick start — a scalar oracle
 
@@ -64,6 +65,9 @@ best_value(result)               # objective at the best point
 history_table(result)            # printed table
 write_history(result, "h.csv")   # CSV
 ```
+
+A runnable version of this tour, including a resume, is [`examples/quickstart.jl`](examples/quickstart.jl)
+(`julia --project=. examples/quickstart.jl` from an empty directory).
 
 ## Evaluating several points at a time
 
@@ -214,7 +218,7 @@ back to random search.
 ## Development
 
 ```bash
-julia --project=. -e 'using Pkg; Pkg.test()'    # 273 tests
+julia --project=. -e 'using Pkg; Pkg.test()'    # 447 tests
 julia --project=docs docs/make.jl               # build the documentation
 ```
 
