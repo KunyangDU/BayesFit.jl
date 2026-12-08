@@ -10,3 +10,5 @@ runs/
 *.csv
 
 .DS_Store
+!examples/heat_capacity/runs/
+!examples/heat_capacity/runs/**

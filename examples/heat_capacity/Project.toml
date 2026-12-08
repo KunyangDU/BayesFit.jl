@@ -1,0 +1,11 @@
+# Environment for the worked example. It is separate from the package environment:
+# the example needs a lattice library and plotting, the library does not.
+[deps]
+BayesFit = "0170407d-7f82-43bf-87fa-cb9c36abd487"
+CairoMakie = "13f3f980-e62b-5c42-98c6-ff1f3baf88f0"
+Dierckx = "39dd38d3-220a-591b-8e3c-4c3a8c710a94"
+FiniteLattices = "650210df-7c64-40ac-8e1f-94ea4f378b07"
+JLD2 = "033835bb-8acc-5ee8-8aae-3f567f8a3819"
+
+[compat]
+julia = "1.10"

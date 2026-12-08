@@ -1,0 +1,20 @@
+evaluations: 14
+best: J=0.990393 Delta=0.844534 Hz=0.200
+truth: J=1.0000 Delta=0.8000 Hz=0.2000
+log10 loss: 0.089256
+relative parameter errors: dJ=-0.96% dDelta=+5.57%
+chi2 per point: 1.228
+  [ 1] J=0.93333 Delta=1.00000 value=0.88837 ok
+  [ 2] J=0.66667 Delta=0.60000 value=3.03059 ok
+  [ 3] J=0.80000 Delta=0.73333 value=2.47606 ok
+  [ 4] J=1.06667 Delta=0.46667 value=1.09597 ok
+  [ 5] J=1.20000 Delta=1.13333 value=2.48848 ok
+  [ 6] J=1.33333 Delta=0.86667 value=2.54236 ok
+  [ 7] J=0.98446 Delta=0.74451 value=0.67618 ok
+  [ 8] J=1.00718 Delta=1.17554 value=1.83696 ok
+  [ 9] J=0.96498 Delta=0.57505 value=1.45035 ok
+  [10] J=0.98242 Delta=0.87525 value=0.24845 ok
+  [11] J=0.97690 Delta=0.91536 value=0.41883 ok
+  [12] J=0.98830 Delta=0.85408 value=0.12980 ok
+  [13] J=0.99277 Delta=0.86430 value=0.16748 ok
+  [14] J=0.99039 Delta=0.84453 value=0.08926 ok

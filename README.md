@@ -69,6 +69,31 @@ write_history(result, "h.csv")   # CSV
 A runnable version of this tour, including a resume, is [`examples/quickstart.jl`](examples/quickstart.jl)
 (`julia --project=. examples/quickstart.jl` from an empty directory).
 
+## Worked example — a specific-heat fit
+
+A 4×4 spin-½ XXZ model (28 bonds, Hz = 0.2, truth J = 1.0, Δ = 0.8) sampled the way an
+experiment would: the observable is the **specific heat**, the theory side can only afford
+a few dozen ED evaluations, and the data carry 1 % noise.
+
+```
+truth ──► ED spectrum ──► C = β²Var(ε) + 1 % noise        (data, 57 temperatures)
+  θ   ──► ED (≈110 s) ──► E at 14 scatter T ──► cubic spline ──► C(β)   (forward)
+```
+
+14 evaluations (6 LHS + 8 BO, ≈ 26 min):
+
+| | value |
+| --- | --- |
+| best fit | **J = 0.9904, Δ = 0.8445** (truth 1.0 / 0.8) |
+| error | ΔJ = −0.96 %, ΔΔ = +5.6 % |
+| log₁₀ loss | 0.0893 — the true parameters give 0.0305 (the noise floor) |
+
+![specific heat fit](examples/heat_capacity/figures/fig3_fit.png)
+
+The fitted χ² is only 15 % above the truth's, so the Δ bias is consistent with 1 % noise on
+a derivative observable. The full case study — scripts, data, artifacts, and the surrogate
+map of the optimization — is in [`examples/heat_capacity/`](examples/heat_capacity/).
+
 ## Evaluating several points at a time
 
 A cluster usually gives you several nodes but one expensive evaluation saturates one of
