@@ -37,7 +37,7 @@ best_parameters(res), best_value(res)
 - 代理模型：`KrigingModel`（封装 `Surrogates.Kriging`，`p` 调光滑度）
 - 采集函数：EI、EI-plus（探索比例）、UCB、PI；候选池 + 可选**局部精修**
 - 预算：多阶段 `Phase`、批量 `ask!(opt, n)`（constant liar）、`run_batched!`
-- 断点：CSV checkpoint、`resume`、`warm_start`
+- 断点：JLD2 checkpoint（原子替换）、`resume`、`warm_start`
 - 约束：可行性过滤（0 成本）/ 输出有效性 / **昂贵约束的 cEI**
 - 数据：曲线、标量、派生量（`extract`）、权重、`rel/abs/sigma/协方差`、单边界
 - 噪声：`repeats` 重复平均

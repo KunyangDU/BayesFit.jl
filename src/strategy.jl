@@ -31,7 +31,7 @@ How to spend the evaluation budget.
   * `phases` — the acquisition schedule (see [`Phase`](@ref)).
   * `initial_design` — number of space-filling points evaluated before the first phase.
   * `pool_size` — number of candidate points scored per iteration.
-  * `checkpoint` — optional CSV path; one line is appended after every evaluation.
+  * `checkpoint` — optional JLD2 path; the file is replaced atomically after every evaluation.
   * `warm_start` — `(θ, value)` or `(θ, value, constraint_violations)` tuples injected as known observations (see
     [`resume`](@ref)); they count toward the budget.
   * `surrogate_options` — keyword arguments for the surrogate, e.g. `(p = 1.0,)` for

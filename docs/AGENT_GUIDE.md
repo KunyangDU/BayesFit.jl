@@ -79,7 +79,7 @@ objectives → strategy → optimizer → results/checkpoint/io`。**物理代�
 | 代理模型 | `Surrogates.Kriging`（唯一） | 已覆盖 `p` 调节的光滑度范围；自己的 GP 是重复实现，已删除 |
 | EI / EI-plus / UCB / PI | 自研（`score`） | 需要 `PoolContext` 与 plus 的探索语义，Surrogates 的采集函数绑定其自身 API |
 | 批量选点（constant liar） | 自研 | 要叠可行性过滤、`batch_min_distance`、可插拔采集函数 |
-| 检查点 CSV / resume | 自研 | 要人可读、跨版本续跑；`CSV.jl` 不在依赖树 |
+| 检查点 / resume | 自研（JLD2 快照） | 整文件原子替换；记录含身份/状态/约束；不承诺跨版本读取 |
 | 线性插值 | 自研 | 依赖树里没有 `Interpolations`/`DataInterpolations`，且需要"范围外返回 NaN" |
 | 候选池、去重 | 自研 | 各 10 行，语义（局部抖动、批内间距）与通用采样器不同 |
 
