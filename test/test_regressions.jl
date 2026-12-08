@@ -98,15 +98,66 @@
         @test all(length(r) == 2 for r in
                   resume(path; names=parameter_names(space1), with_constraints=false))
 
-        # a checkpoint written before the column existed still parses and reports "unknown"
-        old = joinpath(dir, "old.csv")
-        open(old, "w") do io
-            println(io, "iteration,phase,x,value,status,elapsed")
-            println(io, "1,0,0.5,0.2,ok,1.0")
-        end
-        @test checkpoint_names(old) == ["x"]
-        @test read_checkpoint(old).constraints == [Float64[]]
-        @test resume(old; with_constraints=true)[1][3] == Float64[]
+        # a record without constraint values reports "unknown" (empty) on the way back
+        bare = joinpath(dir, "bare.jld2")
+        JLD2.save_object(bare, (format_version = BayesFit.CHECKPOINT_FORMAT_VERSION,
+            names = ["x"],
+            records = [(iteration = 1, phase = 0, obs_id = 1, theta = [0.5], value = 0.2,
+                        status = "ok", elapsed = 1.0, constraints = Float64[])]))
+        @test checkpoint_names(bare) == ["x"]
+        @test read_checkpoint(bare).constraints == [Float64[]]
+        @test resume(bare; with_constraints=true)[1][3] == Float64[]
+    end
+
+    # ── tenth review: tolerance round trip and full-record warm comparison ─
+    @testset "a tolerance match and its correction stay one record" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.jld2")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
+            initial_design=1, seed=3, verbose=false, checkpoint=path)
+        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
+        proposal = ask!(opt)
+        tell!(opt, [nextfloat(proposal[1])], 0.02)   # matches within tolerance
+        @test isempty(opt.pending)
+        @test observations(opt)[1].theta[1] ≈ proposal[1]   # the issued parameter is kept
+        tell!(opt, proposal, 0.03)                   # verbatim correction
+        @test length(observations(opt)) == 1
+        @test observations(opt)[1].value ≈ 0.03
+        rows = resume(path; names=parameter_names(space1))
+        @test length(rows) == 1                      # a readable, single record
+        @test rows[1][2] ≈ 0.03
+        @test rows[1][1][1] ≈ proposal[1]
+    end
+
+    @testset "warm history compares the whole record" begin
+        dir = mktempdir()
+        path = joinpath(dir, "cp.jld2")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        constraints = [ExpensiveConstraint(:a, θ -> θ[1] - 0.5)]
+        objective = FunctionObjective(θ -> θ[1]; expensive=constraints)
+        mk(ws) = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
+            initial_design=1, seed=3, verbose=false, checkpoint=path, warm_start=ws)
+        names = parameter_names(space1)
+
+        opt = BayesOptimizer(space1, objective, mk(Tuple[]))
+        tell!(opt, [0.2], 0.3; constraints=[-0.1])
+        @test resume(path; names=names, with_constraints=true)[1][3] == [-0.1]
+
+        # same value, different constraint value -> the correction is persisted
+        opt2 = BayesOptimizer(space1, objective, mk([([0.2], 0.3, [0.1])]))
+        @test observations(opt2)[1].constraints == [0.1]
+        rows = resume(path; names=names, with_constraints=true)
+        @test length(rows) == 1
+        @test rows[1][3] == [0.1]
+
+        # a failure becomes history when it is imported as a success
+        tell!(opt2, [0.6], EvaluationResult(0.6, :invalid, nothing))
+        @test all(r -> !(r[1][1] ≈ 0.6),
+            resume(path; names=names, with_constraints=true))
+        opt3 = BayesOptimizer(space1, objective, mk([([0.6], 0.6)]))
+        rows = resume(path; names=names, with_constraints=true)
+        @test any(r -> r[1][1] ≈ 0.6, rows)
     end
 
     # ── ninth review: same-path resume, conflicting ids, truncated rows ──
@@ -130,67 +181,6 @@
         @test best(opt2) === nothing
         cp = read_checkpoint(path)
         @test allunique(cp.obs_id) || length(unique(cp.obs_id)) == 1
-    end
-
-    @testset "conflicting ids are reported and repairable" begin
-        dir = mktempdir()
-        path = joinpath(dir, "bad.csv")
-        open(path, "w") do io
-            println(io, "iteration,phase,x,value,status,elapsed,constraints,obs_id")
-            println(io, "1,0,0.2,0.1,ok,1.0,,1")
-            println(io, "1,0,0.8,0.2,ok,2.0,,1")     # same id, different point
-        end
-        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
-        @test_throws ArgumentError read_checkpoint(path)
-        @test_throws ArgumentError resume(path; names=parameter_names(space1))
-        repair_checkpoint!(path)
-        rows = resume(path; names=parameter_names(space1))
-        @test sort([r[1][1] for r in rows]) == [0.2, 0.8]
-        @test length(read_checkpoint(path)) == 2
-    end
-
-    @testset "a truncated old row aborts before migration" begin
-        dir = mktempdir()
-        path = joinpath(dir, "old.csv")
-        open(path, "w") do io
-            println(io, "iteration,phase,x,value,status,elapsed")
-            println(io, "1,0,0.5,0.2,ok,1.0")
-            println(io, "2,0,0.6")                    # truncated
-        end
-        before = read(path, String)
-        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
-        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
-            initial_design=1, seed=1, verbose=false, checkpoint=path)
-        @test_throws ArgumentError BayesOptimizer(space1,
-            FunctionObjective(θ -> θ[1]^2), strategy)
-        @test read(path, String) == before            # untouched
-    end
-
-    # ── eighth review: migration ids, wave numbering, correction phase ───
-    @testset "migration keeps distinct old points" begin
-        for with_constraints in (false, true)
-            dir = mktempdir()
-            path = joinpath(dir, "old.csv")
-            open(path, "w") do io
-                if with_constraints
-                    println(io, "iteration,phase,x,value,status,elapsed,constraints")
-                    println(io, "1,0,0.2,0.1,ok,1.0,")
-                    println(io, "1,0,0.8,0.2,ok,2.0,")
-                else
-                    println(io, "iteration,phase,x,value,status,elapsed")
-                    println(io, "1,0,0.2,0.1,ok,1.0")
-                    println(io, "1,0,0.8,0.2,ok,2.0")
-                end
-            end
-            space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
-            strategy = OptimizationStrategy(KrigingModel,
-                [Phase(ExpectedImprovement(0.0), 1)]; initial_design=1, seed=1,
-                verbose=false, checkpoint=path)
-            opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
-            tell!(opt, [0.5], 0.25)                       # append a new observation
-            rows = resume(path; names=parameter_names(space1))
-            @test sort([r[1][1] for r in rows]) == [0.2, 0.5, 0.8]
-        end
     end
 
     @testset "one on_wave per wave, continuous numbering" begin
@@ -261,28 +251,6 @@
         @test opt_tiny.pending[1][2] == stored          # the proposal is untouched
         @test observations(opt_tiny)[1].theta[1] ≈ 0.1
         @test observations(opt_tiny)[1].u ≈ to_unit(space_tiny, [0.1])
-    end
-
-    @testset "old files merge by point, new files by id" begin
-        dir = mktempdir()
-        old = joinpath(dir, "old.csv")
-        open(old, "w") do io
-            println(io, "iteration,phase,x,value,status,elapsed")
-            println(io, "1,0,0.2,0.1,ok,1.0")
-            println(io, "1,0,0.8,0.2,ok,2.0")       # same iteration, different point
-        end
-        rows = resume(old; names=parameter_names(ParameterSpace(parameter(:x, 0.0, 1.0))))
-        @test length(rows) == 2                     # both kept: no stable id to merge on
-
-        new = joinpath(dir, "new.csv")
-        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
-        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
-            initial_design=1, seed=2, verbose=false, checkpoint=new)
-        opt = BayesOptimizer(space1, FunctionObjective(θ -> θ[1]^2), strategy)
-        tell!(opt, [0.2], 0.1)
-        tell!(opt, [0.2], 0.15)                     # correction: same id
-        tell!(opt, [0.2], EvaluationResult(0.15, :invalid, nothing))
-        @test isempty(resume(new; names=parameter_names(space1)))
     end
 
     @testset "a staged retry still fires the callbacks" begin
@@ -397,7 +365,7 @@
         @test calls[] == 1                          # the evaluator was not re-run
         @test length(observations(opt)) == 6
         @test isempty(opt.pending)
-        @test length(readlines(path)) == 1 + 6      # header + six rows
+        @test length(read_checkpoint(path)) == 6
         @test allunique([o.iteration for o in observations(opt)])
         @test length(resume(path; names=parameter_names(space1))) == 6
     end
@@ -741,26 +709,6 @@
     end
 
     # ── second review: an old checkpoint is migrated before appending ────
-    @testset "old checkpoint migration" begin
-        dir = mktempdir()
-        path = joinpath(dir, "old.csv")
-        open(path, "w") do io
-            println(io, "iteration,phase,x,value,status,elapsed")
-            println(io, "1,0,0.5,0.2,ok,1.0")
-        end
-        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
-        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 1)];
-            initial_design=1, seed=1, verbose=false, checkpoint=path)
-        opt = BayesOptimizer(space1, FunctionObjective(θ -> (θ[1] - 0.3)^2), strategy)
-        @test checkpoint_names(path) == ["x"]
-        tell!(opt, [0.2], 0.5)
-        cp = read_checkpoint(path)               # old row + new row, one layout
-        @test length(cp) == 2
-        @test cp.constraints[1] == Float64[]     # unknown
-        @test cp.constraints[2] == Float64[]
-    end
-
-    # ── expensive constraints can be read off the forward output ─────────
     @testset "constraints from the forward output" begin
         space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
         responses = [CurveResponse(:c, [1.0, 2.0], [1.0, 2.0])]

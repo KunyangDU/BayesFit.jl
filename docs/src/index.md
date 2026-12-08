@@ -128,7 +128,6 @@ Checkpoint
 checkpoint_names
 read_checkpoint
 resume
-repair_checkpoint!
 ```
 
 ## Posterior slices and JLD2 persistence

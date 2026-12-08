@@ -226,7 +226,7 @@
             verbose=false, checkpoint=path)
         res = optimize(space, FunctionObjective(quadratic), strategy)
         lines = readlines(path)
-        @test length(lines) == 1 + 8          # header + evaluations
+        @test length(read_checkpoint(path)) == 8          # header + evaluations
         out = joinpath(dir, "table.csv")
         write_history(res, out)
         @test length(readlines(out)) == 1 + 8

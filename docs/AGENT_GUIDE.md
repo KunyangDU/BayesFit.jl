@@ -179,11 +179,11 @@ expensive = [ExpensiveConstraint(:xmax, θ -> θ[1] - 0.6)]      # 要跑一次�
 incumbent（否则 EI 会一直追不可行区的更优点）。没有约束值时该约束自动失效；
 `best`/`best_parameters` 在有昂贵约束时只挑可行点（全不可行才回退；约束值未知的观测不算可行）。
 `warm_start` 走同一套校验：非有限目标值、越界参数直接报错；重复行会被丢弃。
-检查点数值按 `%.17g` 写入，`Float64` 可精确往返（边界点也能恢复）；同一参数点的多行记录
-在 `resume` 时**只保留最后一行**（更正与"后来被判无效"都能正确恢复）。检查点会把约束值写进
-`constraints` 列，`resume` **默认**返回 `(θ, value, violations)`，
-旧文件没有该列时约束值视为"未知"（`with_constraints=false` 可退回旧的两元组）。
-以旧格式文件作 `checkpoint` 续跑时，打开时会先就地迁移到新格式，不会新旧列混写。
+检查点是 **JLD2** 快照：`(format_version, names, records)`，每条记录含
+`iteration, phase, obs_id, theta, value, status, elapsed, constraints`。每次提交把全部记录写进
+同目录临时文件再原子替换；写失败时内存、队列与旧文件都不变。`resume` 按 `obs_id` 归并
+（更正与"后来判无效"都以最后一条为准），旧版本写出的检查点不做兼容，读不了会明确报错
+并提示重跑或用原版本读取。
 
 ### 3.5 目标
 
@@ -279,11 +279,9 @@ JLD2.save_object("runs/posterior.jld2", grid)      # 存对象直接用 JLD2
 save_result(res, "runs/result.jld2")            # 整个结果（含 observations）
 load_result("runs/result.jld2")
 
-# 断点（为什么是 CSV 不是 JLD2：逐行 append 让被杀的作业留下完整前缀；不依赖 Julia 类型
-# 定义，加字段不会让旧文件读不出来；可以 tail/grep/进 pandas。整对象结果才用 JLD2）
+# 断点：JLD2 快照（整文件原子替换；不做跨版本兼容）
 cp = read_checkpoint("checkpoint.csv")
-# 列: iteration,phase,<params>,value,status,elapsed,constraints,obs_id
-#   obs_id 是稳定记录编号（更正的观测沿用原编号）；旧文件没有这一列
+# JLD2 快照；每条记录: iteration, phase, obs_id, theta, value, status, elapsed, constraints
 rows = resume("checkpoint.csv"; names=parameter_names(space))   # Vector{(θ, value, violations)}
 rows = resume("checkpoint.csv"; with_constraints=true)  # 3 元组，续跑保留昂贵约束值
 strategy = OptimizationStrategy(...; warm_start=rows, checkpoint="new.csv")

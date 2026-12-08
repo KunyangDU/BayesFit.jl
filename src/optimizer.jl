@@ -85,19 +85,15 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
     path = strategy.checkpoint
     next_iteration = 1
     next_id = 1
-    identity = Dict{Tuple,NTuple{4,Int}}()          # θ → (obs_id, iteration, phase, value_row)
-    recorded = Dict{Tuple,Float64}()                # θ → value already in the file
+    identity = Dict{Tuple,NTuple{4,Int}}()          # θ → (obs_id, iteration, phase, row)
+    recorded = Dict{Tuple,Any}()                    # θ → the record already on file
     if path !== nothing && isfile(path)
-        # parse before touching the file: a malformed or conflicting checkpoint must not
-        # be migrated or appended to
         cp = read_checkpoint(path)
         existing = checkpoint_names(path)
         expected = String.(string.(parameter_names(space)))
         existing == expected || throw(ArgumentError(
             "BayesFit: checkpoint $path has columns $existing but the search space " *
             "has $expected; use a different file for this optimization"))
-        _migrate_checkpoint!(path)                  # old files get the current layout
-        cp = read_checkpoint(path)
         isempty(cp.iteration) || begin
             next_iteration = maximum(cp.iteration) + 1
             next_id = maximum(cp.obs_id) + 1
@@ -108,7 +104,8 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
             for i in sort(collect(values(latest)))
                 θ = Tuple(cp.theta[i])
                 identity[θ] = (cp.obs_id[i], cp.iteration[i], cp.phase[i], i)
-                recorded[θ] = cp.value[i]
+                recorded[θ] = (value = cp.value[i], constraints = cp.constraints[i],
+                    success = cp.status[i] in ("ok", "warm"))
             end
         end
     end
@@ -123,7 +120,7 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
     # the existing record instead of creating a second one
     if !isempty(order)
         observations = Observation[]
-        rows = String[]
+        rows = Any[]
         for key in order
             θ, value, violations = history[key]
             u = to_unit(space, θ)
@@ -138,16 +135,21 @@ function BayesOptimizer(space::ParameterSpace, objective::AbstractObjective,
             observation = Observation(iteration, phase, id, u, θ, value, :ok, nothing,
                 violations)
             push!(observations, observation)
-            # only write when the point is new, or when the injected value corrects the
-            # value already on record
-            needs_row = known === nothing || !(recorded[Tuple(θ)] == value)
-            needs_row && push!(rows, _checkpoint_row(iteration, phase, θ, value, "warm",
-                0.0, violations, id))
+            # only write when the point is new, or when the injected history differs from
+            # what is already on record (value *or* constraint values); an identical
+            # re-injection adds nothing
+            needs_row = known === nothing ||
+                        !(recorded[Tuple(θ)].value == value &&
+                          recorded[Tuple(θ)].constraints == violations &&
+                          recorded[Tuple(θ)].success)
+            needs_row && push!(rows, (iteration = iteration, phase = phase, obs_id = id,
+                theta = θ, value = value, status = "warm", elapsed = 0.0,
+                constraints = violations))
         end
         isempty(rows) || _commit_checkpoint!(opt, rows)
         append!(opt.observations, observations)
     elseif path !== nothing
-        _commit_checkpoint!(opt, String[])       # create the file with its header
+        _commit_checkpoint!(opt, Any[])          # create the file
     end
     return opt
 end
@@ -612,8 +614,7 @@ function _flush_uncommitted!(opt::BayesOptimizer, on_wave::Union{Nothing,Functio
     staged = opt.uncommitted
     staged === nothing && return nothing
     prepared = staged.prepared
-    _commit_checkpoint!(opt, [_checkpoint_row(o.iteration, o.phase, o.theta, o.value,
-        string(o.status), elapsed, o.constraints, o.obs_id) for (o, _, _, elapsed) in prepared])
+    _commit_checkpoint!(opt, [_checkpoint_record(o, elapsed) for (o, _, _, elapsed) in prepared])
     for (observation, matched, existing, _) in prepared
         _apply_observation!(opt, observation, matched, existing)
     end
@@ -646,6 +647,10 @@ function _prepare_observation(opt::BayesOptimizer, θ::AbstractVector{<:Real},
     end
     matched = index === nothing ? nothing : opt.pending[index]
     u = matched === nothing ? uθ : matched[1]
+    # a tolerance match means "this is the proposal, serialized and parsed back": record
+    # the parameters that were issued, so the checkpoint never holds two coordinates for
+    # one record
+    θ_recorded = matched === nothing ? float.(θ) : copy(matched[2])
     key = _search_key(opt.space, u)
     existing = findfirst(o -> _search_key(opt.space, o.u) == key, opt.observations)
     # the phase that chose the point: the proposal's, or the original observation's when
@@ -663,7 +668,7 @@ function _prepare_observation(opt::BayesOptimizer, θ::AbstractVector{<:Real},
     else
         (opt.observations[existing].iteration, opt.observations[existing].obs_id)
     end
-    observation = Observation(iteration, phase, obs_id, copy(u), float.(θ),
+    observation = Observation(iteration, phase, obs_id, copy(u), θ_recorded,
         result.value, result.status,
         opt.strategy.keep_outputs ? result.output : nothing, result.constraints)
     return observation, matched, existing, time() - opt.started_at
@@ -695,9 +700,7 @@ function tell!(opt::BayesOptimizer, θ::AbstractVector{<:Real}, result::Evaluati
     observation, matched, existing, elapsed = _prepare_observation(opt, θ, result)
     # commit to the checkpoint first: if the write fails nothing in memory or in the queue
     # has changed, so the same evaluation can simply be told again
-    _commit_checkpoint!(opt, [_checkpoint_row(observation.iteration, observation.phase,
-        observation.theta, observation.value, string(observation.status), elapsed,
-        observation.constraints, observation.obs_id)])
+    _commit_checkpoint!(opt, [_checkpoint_record(observation, elapsed)])
     _apply_observation!(opt, observation, matched, existing)
 
     if opt.strategy.verbose

@@ -16,7 +16,7 @@
         @test cp.names == ["x", "y"]
         @test length(cp.theta[1]) == 2
         @test all(cp.status .== "ok")
-        @test length(readlines(path)) == 1 + 8
+        @test length(read_checkpoint(path)) == 8
 
         rows = resume(path; names=parameter_names(space))
         @test length(rows) == 8
@@ -53,7 +53,7 @@
         @test length(cp2) == 7
         @test count(==("warm"), cp2.status) == 5
         @test count(==("ok"), cp2.status) == 2
-        @test length(readlines(path2)) == 1 + 7
+        @test length(read_checkpoint(path2)) == 7
     end
 
     @testset "malformed files" begin

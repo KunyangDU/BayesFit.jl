@@ -2,14 +2,22 @@
 # Persistence and diagnostics: JLD2 objects, posterior slices
 # ────────────────────────────────────────────────────────────────────────────
 
+"Layout version of the result file written by [`save_result`](@ref)."
+const RESULT_FORMAT_VERSION = 1
+
 """
     save_result(result::OptimizationResult, path) -> path
 
 Store a complete result (space, observations, best point, counters) in a JLD2 file, so a
 campaign can be reported or re-plotted without re-running the forward model.
+
+The file carries a `format_version`; a result written by a version with a different layout
+is rejected with an explicit error rather than deserialized into an inconsistent object.
+The payload also holds Julia objects (the parameter space, forward outputs), so it is meant
+to be read with the same or a compatible environment.
 """
 function save_result(result::OptimizationResult, path::AbstractString)
-    payload = (space = result.space,
+    payload = (format_version = RESULT_FORMAT_VERSION, space = result.space,
         observations = result.observations,
         best = result.best,
         n_evaluations = result.n_evaluations,
