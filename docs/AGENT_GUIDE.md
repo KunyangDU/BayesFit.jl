@@ -273,7 +273,7 @@ write_history(res, "h.csv")
 rows = residuals(res, ResponseObjective(forward, responses, loss))
 write_residuals("r.csv", rows)          # 需要 strategy.keep_outputs=true，否则会再跑一次正演
 
-# 后验地形（2D 切片）+ JLD2
+# 结果文件: JLD2 两个键 (format_version, payload)；版本在反序列化前检查
 grid = posterior_grid(opt; dims=(1,2), n=50)     # (names, axis1, axis2, mean, std, fmin, best_u)
 JLD2.save_object("runs/posterior.jld2", grid)      # 存对象直接用 JLD2
 save_result(res, "runs/result.jld2")            # 整个结果（含 observations）

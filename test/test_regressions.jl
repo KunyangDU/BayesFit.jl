@@ -109,6 +109,33 @@
         @test resume(bare; with_constraints=true)[1][3] == Float64[]
     end
 
+    # ── eleventh review: result files check their format version ─────────
+    @testset "result files carry a checked format version" begin
+        dir = mktempdir()
+        path = joinpath(dir, "r.jld2")
+        space1 = ParameterSpace(parameter(:x, 0.0, 1.0))
+        strategy = OptimizationStrategy(KrigingModel, [Phase(ExpectedImprovement(0.0), 2)];
+            initial_design=2, seed=1, verbose=false)
+        res = optimize(space1, FunctionObjective(θ -> (θ[1] - 0.3)^2), strategy)
+        save_result(res, path)
+        @test best_value(load_result(path)) ≈ best_value(res)
+
+        payload = JLD2.jldopen(path, "r") do file
+            file["payload"]
+        end
+        # a wrong version is rejected before the payload is deserialized
+        JLD2.jldopen(path, "w") do file
+            file["format_version"] = 999
+            file["payload"] = payload
+        end
+        @test_throws ArgumentError load_result(path)
+        # so is a file without a version
+        JLD2.jldopen(path, "w") do file
+            file["payload"] = payload
+        end
+        @test_throws ArgumentError load_result(path)
+    end
+
     # ── tenth review: tolerance round trip and full-record warm comparison ─
     @testset "a tolerance match and its correction stay one record" begin
         dir = mktempdir()

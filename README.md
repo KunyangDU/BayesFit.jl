@@ -50,7 +50,7 @@ strategy = OptimizationStrategy(
      Phase(ExpectedImprovement(0.0), 4)];       # polish
     initial_design = 8,
     seed = 1,
-    checkpoint = "runs/trial.csv",
+    checkpoint = "runs/trial.jld2",
     local_refine = true,            # refine the acquisition locally (d >= 6)
     surrogate_options = (p = 1.0,), # Kriging roughness
 )
@@ -125,18 +125,23 @@ weights are applied, so a 100-point curve does not swamp a scalar of equal weigh
 
 ## Longer runs: checkpoints, resuming, time limits
 
-`checkpoint = "run.csv"` appends one line per evaluation (`iteration, phase, θ…, value,
-status, elapsed`). Resume a run without re-evaluating anything:
+`checkpoint = "run.jld2"` stores one record per evaluation (`iteration`, `phase`, `obs_id`,
+`θ`, `value`, `status`, `elapsed`, constraint violations). The file is a JLD2 snapshot that
+is replaced atomically on every commit, so a killed job leaves the last committed state
+intact. Resume a run without re-evaluating anything:
 
 ```julia
-rows = resume("run.csv"; names = parameter_names(space))   # Vector{(θ, value, violations)}
+rows = resume("run.jld2"; names = parameter_names(space))  # Vector{(θ, value, violations)}
 strategy = OptimizationStrategy(KrigingModel, phases;
-                                checkpoint = "run2.csv",    # ← write to a new file
+                                checkpoint = "run2.jld2",   # ← write to a new file
                                 warm_start = rows)
 ```
 
-Injected points count toward the budget, are written to the new checkpoint with status
-`warm`, and are used by the surrogate from the first iteration on. Other budget controls:
+Injected points count toward the budget, keep their original record id when they are
+already in the file (a repeated injection adds nothing), and are used by the surrogate from
+the first iteration on. The checkpoint carries a `format_version`; files written with a
+different layout are rejected explicitly rather than partially deserialized. Other budget
+controls:
 
 ```julia
 strategy = OptimizationStrategy(KrigingModel, phases;

@@ -11,13 +11,14 @@ const RESULT_FORMAT_VERSION = 1
 Store a complete result (space, observations, best point, counters) in a JLD2 file, so a
 campaign can be reported or re-plotted without re-running the forward model.
 
-The file carries a `format_version`; a result written by a version with a different layout
-is rejected with an explicit error rather than deserialized into an inconsistent object.
-The payload also holds Julia objects (the parameter space, forward outputs), so it is meant
-to be read with the same or a compatible environment.
+The file holds two top-level keys: `format_version` and `payload`. The version is read
+*before* the payload, so a file written with an incompatible layout is rejected without
+deserializing (and without trying to rebuild) the objects it contains. The payload holds
+Julia objects (the parameter space, forward outputs), so it is meant to be read in the same
+or a compatible environment.
 """
 function save_result(result::OptimizationResult, path::AbstractString)
-    payload = (format_version = RESULT_FORMAT_VERSION, space = result.space,
+    payload = (space = result.space,
         observations = result.observations,
         best = result.best,
         n_evaluations = result.n_evaluations,
@@ -26,19 +27,41 @@ function save_result(result::OptimizationResult, path::AbstractString)
         n_rejected = result.n_rejected,
         elapsed = result.elapsed,
         stop_reason = result.stop_reason)
-    JLD2.save_object(path, payload)
+    JLD2.jldopen(path, "w") do file
+        file["format_version"] = RESULT_FORMAT_VERSION
+        file["payload"] = payload
+    end
     return path
 end
 
 """
     load_result(path) -> OptimizationResult
 
-Read back a result written by [`save_result`](@ref).
+Read back a result written by [`save_result`](@ref). The stored `format_version` is
+checked before the payload is deserialized; a missing or different version raises an
+explicit error instead of producing an inconsistent object.
 """
 function load_result(path::AbstractString)
-    p = JLD2.load_object(path)
-    return OptimizationResult(p.space, p.observations, p.best, p.n_evaluations,
-        p.n_failed, p.n_invalid, p.n_rejected, p.elapsed, p.stop_reason)
+    isfile(path) || throw(ArgumentError("BayesFit: result file $path does not exist"))
+    version = try
+        JLD2.jldopen(path, "r") do file
+            haskey(file, "format_version") ? file["format_version"] : nothing
+        end
+    catch err
+        throw(ArgumentError("BayesFit: $path is not a readable result file ($err)"))
+    end
+    version === nothing && throw(ArgumentError(
+        "BayesFit: $path has no format_version; it was written by an older BayesFit and " *
+        "cannot be read by this version"))
+    version == RESULT_FORMAT_VERSION || throw(ArgumentError(
+        "BayesFit: $path has result format $version, this version reads format " *
+        "$RESULT_FORMAT_VERSION"))
+    payload = JLD2.jldopen(path, "r") do file
+        file["payload"]
+    end
+    return OptimizationResult(payload.space, payload.observations, payload.best,
+        payload.n_evaluations, payload.n_failed, payload.n_invalid, payload.n_rejected,
+        payload.elapsed, payload.stop_reason)
 end
 
 """
