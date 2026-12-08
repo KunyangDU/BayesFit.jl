@@ -19,7 +19,7 @@ The package is not registered. From a local checkout:
 
 ```julia
 using Pkg
-Pkg.develop(path="/Users/dukunyang/本地资料/TNAlgo/projects/BayesFit.jl")
+Pkg.develop(path="/path/to/BayesFit.jl")
 using BayesFit
 ```
 
