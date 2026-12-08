@@ -138,10 +138,16 @@ build a model, simulate a measurement, design the algorithm.
 
 ### Model
 
-$$H = J \sum_{\langle i,j\rangle} \left( S_i^x S_j^x + S_i^y S_j^y + \Delta S_i^z S_j^z \right) - H_z \sum_i S_i^z$$
+$$
+H = J \sum_{\langle i,j\rangle} \left( S_i^x S_j^x + S_i^y S_j^y + \Delta S_i^z S_j^z \right) - H_z \sum_i S_i^z
+$$
 
-on `YCSqua(4, 4)` — a 4×4 cylinder (open along *x*, periodic along *y*) with 28 bonds and
-2¹⁶ = 65536 states. The "true" parameters are **J = 1.0, Δ = 0.8, Hz = 0.2**; Hz is held
+The two exchange constants can also be written separately, as in most model files:
+$J_{xy} = J$ multiplies the transverse part $S_i^xS_j^x + S_i^yS_j^y$ and
+$J_z = J\,\Delta$ the longitudinal one.
+
+The lattice is `YCSqua(4, 4)` — a 4×4 cylinder (open along *x*, periodic along *y*),
+with 28 bonds and 2¹⁶ = 65536 states. The "true" parameters are **J = 1.0, Δ = 0.8, Hz = 0.2**; Hz is held
 fixed and (J, Δ) are to be recovered. The observable is the **specific heat**, i.e. a
 derivative of the energy, and one forward evaluation is treated as a two-minute experiment.
 
@@ -149,9 +155,11 @@ derivative of the energy, and one forward evaluation is treated as a two-minute 
 
 From the exact spectrum $\{\varepsilon_n\}$,
 
-$$E(\beta) = \frac{\sum_n \varepsilon_n e^{-\beta\varepsilon_n}}{\mathcal Z(\beta)},
+$$
+E(\beta) = \frac{\sum_n \varepsilon_n e^{-\beta\varepsilon_n}}{\mathcal Z(\beta)},
 \qquad
-C(\beta) = \beta^2\,\mathrm{Var}_\beta(\varepsilon) = -\beta^2\frac{\partial E}{\partial\beta}.$$
+C(\beta) = \beta^2\,\mathrm{Var}_\beta(\varepsilon) = -\beta^2\frac{\partial E}{\partial\beta}.
+$$
 
 * **57 temperatures**, $\beta \in [0.4, 6]$; the peak is $C \approx 7.57$ per bond at
   $\beta = 1.6$.

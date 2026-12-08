@@ -6,7 +6,12 @@ which one evaluation is treated as a two-minute experiment. \
 Please run **generate_data.jl** first, then **fit.jl**, then **analyze.jl**.
 
 ## Model ##
-$$H = J \sum_{\langle i,j\rangle} \left( S_i^x S_j^x + S_i^y S_j^y + \Delta S_i^z S_j^z \right) - H_z \sum_i S_i^z$$
+$$
+H = J \sum_{\langle i,j\rangle} \left( S_i^x S_j^x + S_i^y S_j^y + \Delta S_i^z S_j^z \right) - H_z \sum_i S_i^z
+$$
+
+The two exchange constants can also be written separately, as in most model files:
+$J_{xy} = J$ multiplies the transverse part and $J_z = J\,\Delta$ the longitudinal one.
 
 The lattice is `YCSqua(4, 4)`: a 4×4 cylinder with open boundaries along $x$ and periodic
 along $y$, i.e. **28 bonds** and a Hilbert space of $2^{16} = 65536$ states. The "true"
@@ -17,9 +22,11 @@ $H_z$ is held fixed in the fit, while $J$ and $\Delta$ are free.
 The measured quantity is the **specific heat**, i.e. a derivative of the energy. From the
 exact spectrum $\{\varepsilon_n\}$,
 
-$$E(\beta) = \frac{\sum_n \varepsilon_n e^{-\beta \varepsilon_n}}{\mathcal{Z}(\beta)},
+$$
+E(\beta) = \frac{\sum_n \varepsilon_n e^{-\beta \varepsilon_n}}{\mathcal{Z}(\beta)},
 \qquad
-C(\beta) = \beta^2 \operatorname{Var}_\beta(\varepsilon) = -\beta^2 \frac{\partial E}{\partial \beta}.$$
+C(\beta) = \beta^2 \operatorname{Var}_\beta(\varepsilon) = -\beta^2 \frac{\partial E}{\partial \beta}.
+$$
 
 * **Temperatures.** The measurement is reported on **57 points**, $\beta \in [0.4, 6]$
   ($T \in [0.17, 2.5]$). The peak is $C \approx 7.57$ per bond at $\beta = 1.6$.
