@@ -37,6 +37,7 @@ using BayesFit
 ```julia
 using BayesFit
 
+mkpath("runs")                                  # the checkpoint lives there
 space = ParameterSpace(
     parameter(:x, 0.0, 1.0),                    # free, linear
     parameter(:y, 1.0e-2, 1.0e2; scale=:log),   # free, log scale

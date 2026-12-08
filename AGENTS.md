@@ -19,11 +19,12 @@
 
 ```julia
 using Pkg; Pkg.develop(path="/path/to/BayesFit.jl"); using BayesFit
+mkpath("runs")
 
 space = ParameterSpace(parameter(:J, 0.6, 1.4), parameter(:Δ, 0.4, 1.2), parameter(:Hz, 0.2))
 strategy = OptimizationStrategy(KrigingModel,
     [Phase(ExpectedImprovementPlus(0.5), 4), Phase(ExpectedImprovement(0.0), 4)];
-    initial_design = 6, seed = 1, checkpoint = "runs/fit.csv")
+    initial_design = 6, seed = 1, checkpoint = "runs/fit.jld2")
 
 forward  = θ -> (x = betas, E = solver(θ).E, F = solver(θ).F)   # 命名曲线
 responses = [CurveResponse(:E, betas, E_ref), CurveResponse(:F, betas, F_ref)]

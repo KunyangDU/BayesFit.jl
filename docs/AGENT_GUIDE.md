@@ -279,12 +279,12 @@ JLD2.save_object("runs/posterior.jld2", grid)      # 存对象直接用 JLD2
 save_result(res, "runs/result.jld2")            # 整个结果（含 observations）
 load_result("runs/result.jld2")
 
-# 断点：JLD2 快照（整文件原子替换；不做跨版本兼容）
-cp = read_checkpoint("checkpoint.csv")
-# JLD2 快照；每条记录: iteration, phase, obs_id, theta, value, status, elapsed, constraints
-rows = resume("checkpoint.csv"; names=parameter_names(space))   # Vector{(θ, value, violations)}
-rows = resume("checkpoint.csv"; with_constraints=true)  # 3 元组，续跑保留昂贵约束值
-strategy = OptimizationStrategy(...; warm_start=rows, checkpoint="new.csv")
+# 断点：JLD2 快照（每次提交整文件原子替换；不做跨版本兼容）
+cp = read_checkpoint("checkpoint.jld2")
+# 每条记录: iteration, phase, obs_id, theta, value, status, elapsed, constraints
+rows = resume("checkpoint.jld2"; names=parameter_names(space))   # 默认 (θ, value, violations)
+# with_constraints=false 退回 (θ, value) 两元组
+strategy = OptimizationStrategy(...; warm_start=rows, checkpoint="new.jld2")
 ```
 
 ---
@@ -295,10 +295,11 @@ strategy = OptimizationStrategy(...; warm_start=rows, checkpoint="new.csv")
 
 ```julia
 using BayesFit
+mkpath("runs")
 space = ParameterSpace(parameter(:x, 0.0, 1.0), parameter(:y, 0.0, 1.0))
 strategy = OptimizationStrategy(KrigingModel,
     [Phase(ExpectedImprovementPlus(0.5), 8), Phase(ExpectedImprovement(0.0), 6)];
-    initial_design=6, seed=1, checkpoint="runs/a.csv")
+    initial_design=6, seed=1, checkpoint="runs/a.jld2")
 res = optimize(space, FunctionObjective(θ -> (θ[1]-0.3)^2 + (θ[2]-0.7)^2), strategy)
 best_parameters(res)
 ```
@@ -306,6 +307,7 @@ best_parameters(res)
 ### B. 模型-数据拟合（最常用）
 
 ```julia
+mkpath("runs")
 space = ParameterSpace(parameter(:J, 0.6, 1.4), parameter(:Δ, 0.4, 1.2), parameter(:Hz, 0.2))
 
 responses = [CurveResponse(:E, betas, E_ref), CurveResponse(:F, betas, F_ref)]
@@ -319,7 +321,7 @@ strategy = OptimizationStrategy(KrigingModel,
     [Phase(ExpectedImprovementPlus(0.5), 4),
      Phase(ExpectedImprovementPlus(0.1), 4),
      Phase(ExpectedImprovement(0.0), 4)];
-    initial_design=6, seed=1, checkpoint="runs/fit.csv", max_time=20*3600)
+    initial_design=6, seed=1, checkpoint="runs/fit.jld2", max_time=20*3600)
 
 res = fit(space, forward, responses; strategy=strategy)
 best_parameters(res), best_value(res)
@@ -360,7 +362,7 @@ myproject/
 ├── forward.jl          # 物理：正演 + 数据读取 + 单点损失（worker 也用它）
 ├── fit.jl              # 主拟合脚本：参数空间/响应/策略/约束 + 调 fit
 ├── submit.sh           # 提交（本地/集群）
-└── analyze.jl          # 分析：读 runs/*.csv 出图、写结论
+└── analyze.jl          # 分析：读 runs/ 的结果与 history.csv 出图
 ```
 
 **契约**：`θ` 的布局由正演声明，主脚本断言一致，防止参数错位。
