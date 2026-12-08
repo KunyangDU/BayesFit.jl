@@ -10,7 +10,7 @@
 | [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) | 接口全表、四种使用模板、推荐项目结构、失败模式 | **动手前必读** |
 | [`README.md`](README.md) | 安装、快速开始、API 一览 | 第一次接触 |
 | `docs/src/index.md` + docstring | 每个符号的权威说明 | 查签名/语义 |
-| `test/` | 273 个断言，是最准的行为规范 | 想知道边界条件 |
+| `test/` | 447 个断言，是最准的行为规范 | 想知道边界条件 |
 
 > 语言约定：本文与 `docs/AGENT_GUIDE.md` 用中文（工作流文档）；`README.md`、docstring
 > 与 API 文档用英文（对外发布）。
@@ -26,7 +26,10 @@ strategy = OptimizationStrategy(KrigingModel,
     [Phase(ExpectedImprovementPlus(0.5), 4), Phase(ExpectedImprovement(0.0), 4)];
     initial_design = 6, seed = 1, checkpoint = "runs/fit.jld2")
 
-forward  = θ -> (x = betas, E = solver(θ).E, F = solver(θ).F)   # 命名曲线
+function forward(θ)                        # 命名曲线：θ → (x, E, F)
+    r = solver(θ)                          # 你的正演，只需调用一次
+    (x = betas, E = r.E, F = r.F)
+end
 responses = [CurveResponse(:E, betas, E_ref), CurveResponse(:F, betas, F_ref)]
 res = fit(space, forward, responses; strategy = strategy)
 best_parameters(res), best_value(res)
@@ -69,7 +72,7 @@ myproject/
    `predictions` / `loss` / `satisfied` / `evaluate` 上的方法；**不要**用符号开关。
 3. 每个公开符号：在 `src/BayesFit.jl` 导出、有 docstring、在 `test/` 有断言、在
    `docs/src/index.md` 的 `@docs` 里出现。
-4. 改完跑 `julia --project=. -e 'using Pkg; Pkg.test()'`（当前 273 个断言），并更新
+4. 改完跑 `julia --project=. -e 'using Pkg; Pkg.test()'`（当前 447 个断言），并更新
    `docs/AGENT_GUIDE.md` 里受影响的章节（尤其是失败模式表）。
 5. 版本号：破坏性变更走 major，新增能力走 minor，修 bug 走 patch；变更写进 `CHANGELOG.md`。
 

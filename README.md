@@ -33,7 +33,9 @@ using BayesFit
 > | `docs/src/index.md` | API reference built by Documenter |
 > | [`CHANGELOG.md`](CHANGELOG.md) | release notes |
 
-## Quick start — a scalar oracle
+## Quick start
+
+### A scalar objective
 
 ```julia
 using BayesFit
@@ -69,34 +71,7 @@ write_history(result, "h.csv")   # CSV
 A runnable version of this tour, including a resume, is [`examples/quickstart.jl`](examples/quickstart.jl)
 (`julia --project=. examples/quickstart.jl` from an empty directory).
 
-## Evaluating several points at a time
-
-A cluster usually gives you several nodes but one expensive evaluation saturates one of
-them, so the useful parallelism is *across points*. Ask for a batch instead of a point:
-
-```julia
-points = ask!(opt, 4)                 # 4 distinct, well-separated physical parameter vectors
-results = pmap(θ -> evaluate(opt.objective, θ), points)   # in parallel, any order
-for (θ, r) in zip(points, results)
-    tell!(opt, θ, r)                  # order does not matter
-end
-```
-
-Batch members are chosen greedily with a constant-liar rule (each selected point is added
-to the surrogate with the current best value) and kept `batch_min_distance` apart, so the
-batch covers distinct regions instead of four copies of the same maximum. Pending
-proposals count toward the budget, and `tell!` matches each result to its waiting
-proposal.
-
-To drive the whole campaign in waves, pass a batch evaluator — the library never touches
-the scheduler, so the same loop serves `pmap`, `srun`, a job array or a remote queue:
-
-```julia
-res = run_batched!(opt; batch = 4,
-                   evaluator = θs -> my_parallel_evaluation(θs))   # Vector{Float64}, same order
-```
-
-## Quick start — matching model output to reference data
+### Fitting model output to reference data
 
 ```julia
 # a "forward model": physical parameters -> named traces
@@ -127,6 +102,33 @@ weights are applied, so a 100-point curve does not swamp a scalar of equal weigh
 | `sigma` | pointwise (or scalar) uncertainty, with `style = :sigma` |
 | `covariance` | `n × n` covariance of the reference values → Mahalanobis residuals |
 | `extract = out -> ...` | transform the forward output before comparison (units, derived quantities) |
+
+## Evaluating several points at a time
+
+A cluster usually gives you several nodes but one expensive evaluation saturates one of
+them, so the useful parallelism is *across points*. Ask for a batch instead of a point:
+
+```julia
+points = ask!(opt, 4)                 # 4 distinct, well-separated physical parameter vectors
+results = pmap(θ -> evaluate(opt.objective, θ), points)   # in parallel, any order
+for (θ, r) in zip(points, results)
+    tell!(opt, θ, r)                  # order does not matter
+end
+```
+
+Batch members are chosen greedily with a constant-liar rule (each selected point is added
+to the surrogate with the current best value) and kept `batch_min_distance` apart, so the
+batch covers distinct regions instead of four copies of the same maximum. Pending
+proposals count toward the budget, and `tell!` matches each result to its waiting
+proposal.
+
+To drive the whole campaign in waves, pass a batch evaluator — the library never touches
+the scheduler, so the same loop serves `pmap`, `srun`, a job array or a remote queue:
+
+```julia
+res = run_batched!(opt; batch = 4,
+                   evaluator = θs -> my_parallel_evaluation(θs))   # Vector{Float64}, same order
+```
 
 ## Example — a simulated specific-heat measurement
 
