@@ -91,8 +91,9 @@ truth ──► ED spectrum ──► C = β²Var(ε) + 1 % noise        (data, 
 ![specific heat fit](examples/heat_capacity/figures/fig3_fit.png)
 
 The fitted χ² is only 15 % above the truth's, so the Δ bias is consistent with 1 % noise on
-a derivative observable. The full case study — scripts, data, artifacts, and the surrogate
-map of the optimization — is in [`examples/heat_capacity/`](examples/heat_capacity/).
+a derivative observable. The full write-up — Example 1 (ED + simulated measurement) and
+Example 2 (parameter recovery), with the scripts, the data and the run artifacts — is in
+[`examples/heat_capacity/`](examples/heat_capacity/).
 
 ## Evaluating several points at a time
 
